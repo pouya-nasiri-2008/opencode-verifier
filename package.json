@@ -1,0 +1,16 @@
+{
+  "name": "opencode-verifier",
+  "version": "0.1.0",
+  "description": "Read-only verification plugin for OpenCode: independent verifier and skeptic subagents, an evidence-gathering tool, and a /verify command.",
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "files": [
+    "src"
+  ],
+  "license": "MIT",
+  "dependencies": {
+    "@opencode/plugin": "latest"
+  }
+}
