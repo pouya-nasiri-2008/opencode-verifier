@@ -1,6 +1,7 @@
 import { execFile } from "node:child_process"
-import { readFile } from "node:fs/promises"
-import { join } from "node:path"
+import { access, readFile } from "node:fs/promises"
+import { tmpdir } from "node:os"
+import { dirname, isAbsolute, join } from "node:path"
 
 export function truncate(text: string, max: number): string {
   return text.length <= max
@@ -81,44 +82,33 @@ export function extractAssistantText(messages: unknown): string {
   return extractLastMessageText(messages, "assistant")
 }
 
+/** Extract all user texts, in order, from a session context message list. */
+export function extractUserTexts(messages: unknown): string[] {
+  const out: string[] = []
+  for (const message of messageList(messages)) {
+    if (message?.role !== "user" && message?.type !== "user") continue
+    const parts: string[] = []
+    collectTextParts(message.parts ?? message.content, parts)
+    if (!parts.length && typeof message.text === "string") parts.push(message.text)
+    const text = parts.join("\n").trim()
+    if (text) out.push(text)
+  }
+  return out
+}
+
 /** Extract the last user text from a session context message list. */
 export function extractLastUserText(messages: unknown): string {
-  return extractLastMessageText(messages, "user")
+  const texts = extractUserTexts(messages)
+  return texts[texts.length - 1] ?? ""
 }
 
-const REPORT_HEADINGS = [
-  "## Files edited",
-  "## Tracked file contents",
-  "## VCS status",
-  "## Working diff",
-  "## Targeted checks",
-  "## Verifier findings",
-  "## Orchestration error",
-  "## Skeptic verdict",
-  "## Next steps",
-]
-
-/**
- * Return the body of a known report section, trimmed. Stops only at the next
- * known report heading (by prefix), so free-form model output containing its
- * own `## ` headings inside a section is preserved intact.
- */
-export function extractSection(text: string, heading: string): string {
-  const start = text.indexOf(heading)
-  if (start < 0) return ""
-  const rest = text.slice(start + heading.length)
-  let end = rest.length
-  for (const known of REPORT_HEADINGS) {
-    if (heading.startsWith(known) || known.startsWith(heading)) continue
-    const at = rest.indexOf(`\n${known}`)
-    if (at >= 0 && at < end) end = at
-  }
-  return rest.slice(0, end).trim()
-}
+// Report sections are consumed as structured values, never re-parsed from
+// the rendered report, so no section-extraction helper is needed here.
 
 /** A skeptic verdict is clean only when it starts with the clean marker. */
 export function isCleanVerdict(verdict: string): boolean {
-  return /^(NO CONFIRMED ISSUES|VERIFIED)\b/i.test(verdict.trim())
+  const normalized = verdict.trim().replace(/^[#>*\s-]+/, "")
+  return /^(NO CONFIRMED ISSUES|VERIFIED)\b/i.test(normalized)
 }
 
 /** Existing lint/typecheck scripts; test only when asked or clearly relevant. */
@@ -148,6 +138,10 @@ const TEXT_EXTENSIONS = new Set([
   ".json", ".md", ".txt", ".py", ".rs", ".go", ".java",
   ".c", ".h", ".cpp", ".hpp", ".cs", ".rb", ".sh", ".ps1",
   ".yml", ".yaml", ".toml", ".html", ".css", ".scss", ".xml", ".csv",
+  ".php", ".kt", ".kts", ".swift", ".sql", ".vue", ".svelte", ".lua",
+  ".dart", ".ini", ".cfg", ".conf", ".gradle", ".proto", ".graphql", ".gql",
+  ".r", ".scala", ".clj", ".ex", ".exs", ".erl", ".hrl", ".hs", ".lhs",
+  ".pl", ".pm", ".m", ".mm", ".fs", ".fsx", ".vb", ".zig", ".nim", ".cr",
 ])
 
 export function isTextExtension(filePath: string): boolean {
@@ -173,6 +167,8 @@ export interface ExecResult {
   error?: string
   /** True only when the command itself could not be found (ENOENT / not recognized). */
   missing: boolean
+  /** True only when the process was killed by timeout/abort signal. */
+  timedOut: boolean
 }
 
 const NOT_RECOGNIZED = /is not recognized as an internal or external command/i
@@ -180,7 +176,13 @@ const NOT_RECOGNIZED = /is not recognized as an internal or external command/i
 function execCommand(
   file: string,
   args: string[],
-  options: { cwd: string; timeoutMs: number; shell?: boolean; signal?: AbortSignal },
+  options: {
+    cwd: string
+    timeoutMs: number
+    shell?: boolean
+    signal?: AbortSignal
+    env?: Record<string, string>
+  },
 ): Promise<ExecResult> {
   return new Promise((resolve) => {
     execFile(
@@ -192,6 +194,7 @@ function execCommand(
         maxBuffer: 1024 * 1024,
         shell: options.shell ?? false,
         signal: options.signal,
+        env: { ...process.env, ...options.env },
       },
       (error, stdout, stderr) => {
         if (!error) {
@@ -200,6 +203,7 @@ function execCommand(
             stdout: String(stdout),
             stderr: String(stderr),
             missing: false,
+            timedOut: false,
           })
           return
         }
@@ -208,12 +212,19 @@ function execCommand(
         const missing =
           anyError.code === "ENOENT" ||
           NOT_RECOGNIZED.test(`${stdout ?? ""}\n${stderr ?? ""}\n${message}`)
+        const timedOut =
+          anyError.killed === true ||
+          anyError.signal === "SIGTERM" ||
+          anyError.signal === "SIGKILL" ||
+          anyError.code === "ETIMEDOUT" ||
+          /timed out/i.test(message)
         resolve({
           code: typeof anyError.code === "number" ? anyError.code : null,
           stdout: String(stdout ?? ""),
           stderr: String(stderr ?? ""),
           error: message,
           missing,
+          timedOut,
         })
       },
     )
@@ -228,11 +239,57 @@ export function formatResult(label: string, result: ExecResult): string {
       : result.missing
         ? `UNAVAILABLE (${result.error ?? "command not found"})`
         : result.code === null
-          ? `FAIL (timeout/aborted${result.error ? `: ${result.error}` : ""})`
+          ? result.timedOut
+            ? `FAIL (timeout/aborted${result.error ? `: ${result.error}` : ""})`
+            : `FAIL (${result.error ?? "no exit code"})`
           : `FAIL (exit ${result.code})`
   return output
     ? `- ${label}: ${status}\n\`\`\`\n${output}\n\`\`\``
     : `- ${label}: ${status}`
+}
+
+/** Parent directories of a path, nearest first. */
+export function ancestorDirs(filePath: string, maxLevels = 8): string[] {
+  const out: string[] = []
+  let dir = dirname(filePath)
+  for (let i = 0; i < maxLevels; i++) {
+    out.push(dir)
+    const parent = dirname(dir)
+    if (parent === dir) break
+    dir = parent
+  }
+  return out
+}
+
+/**
+ * Project roots (dirs containing package.json) for the given base directory
+ * and changed files, nearest root per file, deduped in discovery order.
+ */
+export async function findProjectRoots(
+  directory: string,
+  changedFiles: string[],
+): Promise<string[]> {
+  const roots: string[] = []
+  const seen = new Set<string>()
+  const consider = async (dir: string) => {
+    if (seen.has(dir)) return
+    seen.add(dir)
+    try {
+      await access(join(dir, "package.json"))
+      roots.push(dir)
+    } catch {
+      // No package.json here; keep walking from changed files.
+    }
+  }
+  await consider(directory)
+  for (const file of changedFiles) {
+    const absolute = isAbsolute(file) ? file : join(directory, file)
+    for (const dir of ancestorDirs(absolute)) {
+      await consider(dir)
+      if (roots.includes(dir)) break
+    }
+  }
+  return roots
 }
 
 /**
@@ -249,22 +306,27 @@ export async function runTargetedChecks(input: {
   const lines: string[] = []
   const timeoutMs = 120_000
 
-  try {
-    const raw = await readFile(join(input.directory, "package.json"), "utf8")
-    const parsed = JSON.parse(raw)
-    const names = autoPackageScripts(parsed?.scripts, input.includeTests)
-    const npm = process.platform === "win32" ? "npm.cmd" : "npm"
+  const roots = await findProjectRoots(input.directory, input.changedFiles)
+  const npm = process.platform === "win32" ? "npm.cmd" : "npm"
+  for (const root of roots) {
+    let names: string[] = []
+    try {
+      const raw = await readFile(join(root, "package.json"), "utf8")
+      names = autoPackageScripts(JSON.parse(raw)?.scripts, input.includeTests)
+    } catch {
+      continue
+    }
     for (const name of names) {
       const result = await execCommand(npm, ["run", name], {
-        cwd: input.directory,
+        cwd: root,
         timeoutMs,
         shell: process.platform === "win32",
         signal: input.signal,
       })
-      lines.push(formatResult(`npm run ${name}`, result))
+      const label =
+        roots.length > 1 ? `npm run ${name} (${root})` : `npm run ${name}`
+      lines.push(formatResult(label, result))
     }
-  } catch {
-    // No readable package.json: not an error, just no package checks.
   }
 
   const pythonFiles = input.changedFiles.filter((f) =>
@@ -278,9 +340,12 @@ export async function runTargetedChecks(input: {
     let done = false
     for (const [exe, args] of candidates) {
       const result = await execCommand(exe, args, {
-        cwd: input.directory,
+        cwd: roots[0] ?? input.directory,
         timeoutMs,
         signal: input.signal,
+        env: {
+          PYTHONPYCACHEPREFIX: join(tmpdir(), "opencode-verifier-pycache"),
+        },
       })
       if (!result.missing) {
         lines.push(

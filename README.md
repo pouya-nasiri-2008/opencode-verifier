@@ -80,6 +80,9 @@ Detected from the project itself, with per-check timeouts:
 - `package.json` scripts: `typecheck` and `lint` when present, plus `test`
   when requested or when changed files look test-related.
 - Changed Python files: `python -m py_compile` (falls back to `py -3`).
+- Checks and VCS evidence are resolved against the edited project root (the
+  nearest `package.json`/repository above the changed files), not just the
+  session directory, so nested repos in a parent workspace still verify.
 
 Unavailable tools are reported as such, never silently skipped.
 

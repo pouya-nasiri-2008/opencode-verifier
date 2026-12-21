@@ -1,9 +1,14 @@
 import { describe, expect, test } from "bun:test"
+import { mkdtemp, rm, writeFile } from "node:fs/promises"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
 import {
+  ancestorDirs,
   autoPackageScripts,
   extractAssistantText,
   extractLastUserText,
-  extractSection,
+  extractUserTexts,
+  findProjectRoots,
   formatResult,
   hasTestLikePath,
   isCleanVerdict,
@@ -84,23 +89,36 @@ describe("extractAssistantText", () => {
     expect(extractLastUserText(messages)).toBe("second")
   })
 
-  test("extractSection returns one known report section body", () => {
-    const text = "# H\n\n## Verifier findings\nfoo\n## Next steps\nbar\n"
-    expect(extractSection(text, "## Verifier findings")).toBe("foo")
-    expect(extractSection(text, "## Missing")).toBe("")
+  test("extractUserTexts returns all user texts in order", () => {
+    const messages = [
+      { role: "user", content: [{ type: "text", text: "first" }] },
+      { role: "assistant", content: [{ type: "text", text: "ok" }] },
+      { type: "user", parts: [{ type: "text", text: "second" }] },
+    ]
+    expect(extractUserTexts(messages)).toEqual(["first", "second"])
   })
 
-  test("extractSection preserves embedded ## headings from model output", () => {
-    const text =
-      "## Skeptic verdict (confirmed issues only)\n## Confirmed issues\n1. bad\n## Next steps\nx\n"
-    expect(
-      extractSection(text, "## Skeptic verdict (confirmed issues only)"),
-    ).toBe("## Confirmed issues\n1. bad")
+  test("ancestorDirs walks nearest-first", () => {
+    const dirs = ancestorDirs(join("root", "a", "b", "file.ts"))
+    expect(dirs.slice(0, 2)).toEqual([join("root", "a", "b"), join("root", "a")])
+  })
+
+  test("findProjectRoots finds nearest package.json above changed files", async () => {
+    const root = await mkdtemp(join(tmpdir(), "ov-roots-"))
+    try {
+      await writeFile(join(root, "package.json"), "{}", "utf8")
+      const nested = join(root, "src", "deep", "file.ts")
+      expect(await findProjectRoots(root, [nested])).toEqual([root])
+      expect(await findProjectRoots(join(root, "nope"), [nested])).toEqual([root])
+    } finally {
+      await rm(root, { recursive: true, force: true })
+    }
   })
 
   test("isCleanVerdict requires an anchored clean marker", () => {
     expect(isCleanVerdict("No confirmed issues.")).toBe(true)
     expect(isCleanVerdict("VERIFIED - checked the diff")).toBe(true)
+    expect(isCleanVerdict("**VERIFIED**")).toBe(true)
     expect(isCleanVerdict("not VERIFIED - found issues")).toBe(false)
     expect(isCleanVerdict("CONFIRMED ISSUES\n1. bad")).toBe(false)
     expect(isCleanVerdict("")).toBe(false)
@@ -138,6 +156,9 @@ describe("path helpers", () => {
 
   test("isTextExtension allows source/text and rejects binaries", () => {
     expect(isTextExtension("a/b.ts")).toBe(true)
+    expect(isTextExtension("a/b.php")).toBe(true)
+    expect(isTextExtension("a/b.kt")).toBe(true)
+    expect(isTextExtension("a/b.sql")).toBe(true)
     expect(isTextExtension("a/b")).toBe(true)
     expect(isTextExtension("a/b.exe")).toBe(false)
     expect(isTextExtension("a/b.png")).toBe(false)
@@ -162,6 +183,7 @@ describe("formatResult", () => {
       stdout: "",
       stderr: "'npm.cmd' is not recognized as an internal or external command",
       missing: true,
+      timedOut: false,
     })
     expect(missing).toContain("- npm run test: UNAVAILABLE")
 
@@ -171,14 +193,27 @@ describe("formatResult", () => {
       stderr: "",
       error: "ETIMEDOUT",
       missing: false,
+      timedOut: true,
     })
     expect(timedOut).toContain("- npm run test: FAIL (timeout/aborted: ETIMEDOUT)")
+
+    const ioFailure = formatResult("npm run test", {
+      code: null,
+      stdout: "",
+      stderr: "",
+      error: "spawn EACCES",
+      missing: false,
+      timedOut: false,
+    })
+    expect(ioFailure).toContain("- npm run test: FAIL (spawn EACCES)")
+    expect(ioFailure).not.toContain("timeout/aborted")
 
     const passed = formatResult("npm run lint", {
       code: 0,
       stdout: "ok",
       stderr: "",
       missing: false,
+      timedOut: false,
     })
     expect(passed).toContain("- npm run lint: PASS")
   })

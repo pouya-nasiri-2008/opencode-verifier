@@ -4,7 +4,8 @@ import { isAbsolute, join } from "node:path"
 import {
   errorText,
   extractAssistantText,
-  extractLastUserText,
+  extractUserTexts,
+  findProjectRoots,
   hasTestLikePath,
   isCleanVerdict,
   isProbablyText,
@@ -55,10 +56,30 @@ export default Plugin.define({
     const lastAutoSignature = new Map<string, string>()
     const lastAutoRunAt = new Map<string, number>()
 
-    async function trackedSignature(files: string[]): Promise<string> {
+    async function resolveSessionDirectory(
+      sessionID?: string,
+      contextDir?: unknown,
+    ): Promise<string> {
+      if (sessionID) {
+        try {
+          const session: any = await ctx.session.get({ sessionID })
+          const dir = session?.location?.directory ?? session?.directory
+          if (typeof dir === "string" && dir) return dir
+        } catch {
+          // Fall through to context/location defaults.
+        }
+      }
+      if (typeof contextDir === "string" && contextDir) return contextDir
+      return ctx.location.directory
+    }
+
+    async function trackedSignature(
+      files: string[],
+      directory: string,
+    ): Promise<string> {
       const parts: string[] = []
       for (const file of files.slice(0, MAX_TRACKED_FILES)) {
-        const absolute = isAbsolute(file) ? file : join(ctx.location.directory, file)
+        const absolute = isAbsolute(file) ? file : join(directory, file)
         try {
           const info = await stat(absolute)
           parts.push(`${file}:${info.size}:${Math.floor(info.mtimeMs)}`)
@@ -72,7 +93,12 @@ export default Plugin.define({
     async function inferRequirement(sessionID: string): Promise<string> {
       try {
         const messages = await ctx.session.context({ sessionID })
-        const text = extractLastUserText(messages)
+        const texts = extractUserTexts(messages)
+        const text =
+          [...texts]
+            .reverse()
+            .find((t) => !t.startsWith("[opencode-verifier auto-check]")) ??
+          texts[texts.length - 1]
         if (text) return truncate(text, 2000)
       } catch {
         // Fall through to the generic auto-verify requirement.
@@ -139,8 +165,10 @@ export default Plugin.define({
       title: string,
       prompt: string,
       parentSessionID?: string,
+      directory?: string,
     ): Promise<string> {
       let childID: string | undefined
+      let timer: ReturnType<typeof setTimeout> | undefined
       try {
         const created: any = await ctx.session.create(
           parentSessionID
@@ -148,13 +176,21 @@ export default Plugin.define({
             : {
                 agent: agentID,
                 title,
-                location: { directory: ctx.location.directory },
+                location: { directory: directory ?? ctx.location.directory },
               },
         )
         childID = created?.id ?? created?.sessionID
         if (!childID) throw new Error(`${agentID} session create returned no id`)
         await ctx.session.prompt({ sessionID: childID, text: prompt })
-        await ctx.session.wait({ sessionID: childID })
+        await Promise.race([
+          ctx.session.wait({ sessionID: childID }),
+          new Promise((_, reject) => {
+            timer = setTimeout(
+              () => reject(new Error(`${agentID} review timed out after 300s`)),
+              300_000,
+            )
+          }),
+        ])
         const messages = await ctx.session.context({ sessionID: childID })
         const text = extractAssistantText(messages)
         if (!text) throw new Error(`${agentID} session returned no text`)
@@ -169,6 +205,7 @@ export default Plugin.define({
         }
         throw error
       } finally {
+        if (timer) clearTimeout(timer)
         if (childID) {
           try {
             await ctx.session.remove({ sessionID: childID })
@@ -213,37 +250,67 @@ export default Plugin.define({
       orchestrationError: string
     }> {
           const sessionID: string | undefined = context?.sessionID
-          await loadTracked(sessionID)
-          const { files, scoped } = scopedTrackedFiles(editedFiles, sessionID)
-          const signature = sessionID ? await trackedSignature(files) : ""
-
-          let status = "unavailable"
-          try {
-            status = truncate(stringifyValue(await ctx.vcs.status()), MAX_STATUS_CHARS)
-          } catch (error) {
-            status = `unavailable: ${errorText(error)}`
-          }
-
-          let diff = "unavailable"
-          try {
-            diff = truncate(
-              stringifyValue(await ctx.vcs.diff({ mode: "working", context: 3 })),
-              MAX_DIFF_CHARS,
-            )
-          } catch (error) {
-            diff = `unavailable: ${errorText(error)}`
-          }
-
-          const trackedContents = await readTrackedContents(
-            files,
-            ctx.location.directory,
+          const sessionDir = await resolveSessionDirectory(
+            sessionID,
+            context?.directory ?? context?.cwd ?? context?.location?.directory,
           )
+          await loadTracked(sessionID)
+          const { files } = scopedTrackedFiles(editedFiles, sessionID)
+          const signature = sessionID ? await trackedSignature(files, sessionDir) : ""
+
+          const roots = await findProjectRoots(sessionDir, files)
+          const vcsDir = roots[0] ?? sessionDir
+          const normalizeDir = (p: string) =>
+            p.replace(/\\/g, "/").replace(/\/+$/, "").toLowerCase()
+          const vcsText = async (kind: "status" | "diff"): Promise<string> => {
+            let raw: any
+            let usedDir = vcsDir
+            try {
+              raw =
+                kind === "status"
+                  ? await (ctx.vcs.status as any)({ directory: vcsDir })
+                  : await (ctx.vcs.diff as any)({
+                      mode: "working",
+                      context: 3,
+                      directory: vcsDir,
+                    })
+            } catch {
+              try {
+                raw =
+                  kind === "status"
+                    ? await ctx.vcs.status()
+                    : await ctx.vcs.diff({ mode: "working", context: 3 })
+                usedDir = ctx.location.directory
+              } catch (error) {
+                return `unavailable: ${errorText(error)}`
+              }
+            }
+            const returnedDir = raw?.location?.directory
+            if (
+              typeof returnedDir === "string" &&
+              normalizeDir(returnedDir) !== normalizeDir(usedDir)
+            ) {
+              return `unavailable: VCS directory mismatch (expected ${usedDir}, got ${returnedDir})`
+            }
+            let text = truncate(
+              stringifyValue(raw),
+              kind === "status" ? MAX_STATUS_CHARS : MAX_DIFF_CHARS,
+            )
+            if (Array.isArray(raw?.data) && raw.data.length === 0) {
+              text += `\nNote: VCS reported no changes for ${usedDir}; if tracked files live in a nested repository, this may be the wrong directory.`
+            }
+            return text
+          }
+          const status = await vcsText("status")
+          const diff = await vcsText("diff")
+
+          const trackedContents = await readTrackedContents(files, sessionDir)
 
           const checksSummary =
             input?.checks === "none"
               ? "Skipped by request (checks: none)."
               : await runTargetedChecks({
-                  directory: ctx.location.directory,
+                  directory: sessionDir,
                   changedFiles: files,
                   includeTests:
                     input?.includeTests === true || hasTestLikePath(files),
@@ -298,6 +365,7 @@ export default Plugin.define({
                   evidence,
                 ].join("\n"),
                 sessionID,
+                sessionDir,
               )
             } catch (error) {
               orchestrationError = `verifier unavailable: ${errorText(error)}`
@@ -316,6 +384,7 @@ export default Plugin.define({
                     verifierText,
                   ].join("\n"),
                   sessionID,
+                  sessionDir,
                 )
               } catch (error) {
                 orchestrationError = `skeptic unavailable: ${errorText(error)}`
@@ -366,7 +435,7 @@ export default Plugin.define({
       editor.add({
         name: "check",
         description:
-          "Verify recent changes end-to-end: gather read-only evidence (session-tracked edited files and their contents, VCS status, working diff), run targeted project checks (existing typecheck/lint scripts, test when relevant, py_compile for changed Python files), then run the verifier and skeptic subagents and return only confirmed findings. Set orchestrate=false for evidence only, or checks='none' to skip deterministic checks. Never edits files.",
+          "Verify recent changes end-to-end: gather read-only evidence (session-tracked edited files and their contents, VCS status, working diff), run targeted project checks (existing typecheck/lint scripts, test when relevant, py_compile for changed Python files), then run the verifier and skeptic subagents and return the evidence, check results, and both verdicts. Set orchestrate=false for evidence only, or checks='none' to skip deterministic checks. Never edits files.",
         input: {
           type: "object",
           properties: {
@@ -463,7 +532,8 @@ export default Plugin.define({
             await loadTracked(sid)
             const { files } = scopedTrackedFiles(editedFiles, sid)
             if (!files.length) continue
-            const signature = await trackedSignature(files)
+            const sessionDir = await resolveSessionDirectory(sid)
+            const signature = await trackedSignature(files, sessionDir)
             debugLog(
               `auto-verify event session=${sid} files=${files.length} sigMatch=${lastAutoSignature.get(sid) === signature} cooldownLeftMs=${Math.max(0, (lastAutoRunAt.get(sid) ?? 0) + cooldownMs - Date.now())}`,
             )
@@ -499,13 +569,13 @@ export default Plugin.define({
                 }
               }
             } catch (error) {
-              debugLog(`auto-verify failed session=${sid}: ${errorText(error)}`)
+              console.error(`[verifier] auto-verify failed session=${sid}: ${errorText(error)}`)
             } finally {
               autoRunning.delete(sid)
             }
           }
         } catch (error) {
-          debugLog(`auto-verify subscription failed: ${errorText(error)}`)
+          console.error(`[verifier] auto-verify subscription failed: ${errorText(error)}`)
           // Aborted on unload, or event stream unavailable: manual /verify still works.
         }
       })()
