@@ -1,25 +1,24 @@
 import { Plugin } from "@opencode/plugin"
+import { readFile } from "node:fs/promises"
+import { isAbsolute, join } from "node:path"
+import {
+  errorText,
+  extractAssistantText,
+  hasTestLikePath,
+  isProbablyText,
+  isTextExtension,
+  runTargetedChecks,
+  scopedTrackedFiles,
+  stringifyValue,
+  truncate,
+} from "./lib"
 
 const MAX_STATUS_CHARS = 4000
 const MAX_DIFF_CHARS = 12000
-
-function truncate(text: string, max: number): string {
-  return text.length <= max
-    ? text
-    : `${text.slice(0, max)}\n...[truncated ${text.length - max} chars]`
-}
-
-function stringify(value: unknown): string {
-  try {
-    return JSON.stringify(value, null, 2) ?? String(value)
-  } catch {
-    return String(value)
-  }
-}
-
-function errorText(error: unknown): string {
-  return error instanceof Error ? error.message : String(error)
-}
+const MAX_TRACKED_FILES = 200
+const MAX_CONTENT_FILES = 20
+const MAX_CONTENT_CHARS_PER_FILE = 8000
+const MAX_CONTENT_CHARS_TOTAL = 30000
 
 const VERIFIER_SYSTEM = [
   "You are an independent, read-only verifier for an OpenCode coding session.",
@@ -40,11 +39,9 @@ const SKEPTIC_SYSTEM = [
 
 const VERIFY_WORKFLOW = [
   "Run the verification workflow now, without making unrelated changes:",
-  "1. Call verifier_check with the original requirement for this work.",
-  "2. Spawn the verifier subagent (or a general-purpose subagent acting as verifier if custom agents are unavailable) with the requirement and evidence. Keep it read-only.",
-  "3. Run targeted checks relevant to the changed files (existing test/lint/typecheck scripts; avoid heavy full local suites when a targeted or CI check exists).",
-  "4. Pass confirmed findings to the skeptic subagent to filter false positives.",
-  "5. Only if the original task asked for fixes, fix confirmed issues and re-verify once; otherwise report findings and make no edits.",
+  "1. Call verifier_check with the original requirement for this work. It gathers evidence, runs targeted checks, and runs the verifier and skeptic subagents, returning only confirmed findings.",
+  "2. If verifier_check reports orchestration unavailable, spawn the verifier subagent yourself (or a general-purpose subagent acting as verifier) with the requirement and evidence, keep it read-only, then pass findings to the skeptic subagent.",
+  "3. Only if the original task asked for fixes, fix confirmed issues and re-verify once; otherwise report findings and make no edits.",
   "Final report: checks run and results, confirmed issues fixed or unresolved, and residual risk. Do not claim verified for anything you did not actually check.",
 ].join("\n")
 
@@ -52,6 +49,105 @@ export default Plugin.define({
   id: "verifier",
   async setup(ctx) {
     const editedFiles = new Map<string, Set<string>>()
+
+    async function loadTracked(sessionID?: string): Promise<void> {
+      if (!sessionID || editedFiles.has(sessionID)) return
+      try {
+        const saved: any = await ctx.storage.get(`edited:${sessionID}`)
+        if (Array.isArray(saved)) {
+          editedFiles.set(
+            sessionID,
+            new Set(saved.filter((f) => typeof f === "string")),
+          )
+        }
+      } catch {
+        // Storage is best-effort; in-memory tracking still works.
+      }
+    }
+
+    async function persistTracked(sessionID: string): Promise<void> {
+      const set = editedFiles.get(sessionID)
+      if (!set) return
+      try {
+        await ctx.storage.set(`edited:${sessionID}`, [...set].slice(-MAX_TRACKED_FILES))
+      } catch {
+        // Storage is best-effort; in-memory tracking still works.
+      }
+    }
+
+    async function readTrackedContents(
+      files: string[],
+      directory: string,
+    ): Promise<string> {
+      const sections: string[] = []
+      let budget = MAX_CONTENT_CHARS_TOTAL
+      for (const file of files.slice(0, MAX_CONTENT_FILES)) {
+        if (budget <= 0) break
+        if (!isTextExtension(file)) continue
+        const absolute = isAbsolute(file) ? file : join(directory, file)
+        try {
+          const buffer = await readFile(absolute)
+          if (buffer.byteLength > 200_000) continue
+          const bytes = new Uint8Array(buffer)
+          if (!isProbablyText(bytes)) continue
+          const text = truncate(
+            new TextDecoder().decode(bytes),
+            Math.min(MAX_CONTENT_CHARS_PER_FILE, budget),
+          )
+          if (!text.trim()) continue
+          sections.push(`### ${file}\n${text}`)
+          budget -= text.length
+        } catch {
+          // Missing/binary/unreadable tracked files are skipped.
+        }
+      }
+      return sections.join("\n\n")
+    }
+
+    async function runReviewAgent(
+      agentID: string,
+      title: string,
+      prompt: string,
+      parentSessionID?: string,
+    ): Promise<string> {
+      let childID: string | undefined
+      try {
+        const created: any = await ctx.session.create(
+          parentSessionID
+            ? { parentID: parentSessionID, agent: agentID, title }
+            : {
+                agent: agentID,
+                title,
+                location: { directory: ctx.location.directory },
+              },
+        )
+        childID = created?.id ?? created?.sessionID
+        if (!childID) throw new Error(`${agentID} session create returned no id`)
+        await ctx.session.prompt({ sessionID: childID, text: prompt })
+        await ctx.session.wait({ sessionID: childID })
+        const messages = await ctx.session.context({ sessionID: childID })
+        const text = extractAssistantText(messages)
+        if (!text) throw new Error(`${agentID} session returned no text`)
+        return text
+      } catch (error) {
+        if (childID) {
+          try {
+            await ctx.session.interrupt({ sessionID: childID, resume: false })
+          } catch {
+            // Best-effort cleanup on failure.
+          }
+        }
+        throw error
+      } finally {
+        if (childID) {
+          try {
+            await ctx.session.remove({ sessionID: childID })
+          } catch {
+            // Best-effort cleanup.
+          }
+        }
+      }
+    }
 
     await ctx.agent.transform((editor) => {
       const denyMutations = (agent: any) => {
@@ -80,12 +176,12 @@ export default Plugin.define({
     await ctx.tool.transform((editor) => {
       editor.namespace({
         name: "verifier",
-        description: "Read-only verification evidence for recent changes",
+        description: "Read-only verification of recent changes",
       })
       editor.add({
         name: "check",
         description:
-          "Gather read-only verification evidence for recent changes: files edited in this session (tracked by the plugin), VCS status, and the working diff (truncated). Use before final delivery, then spawn the verifier and skeptic subagents with this evidence and run targeted project checks. Never edits files.",
+          "Verify recent changes end-to-end: gather read-only evidence (session-tracked edited files and their contents, VCS status, working diff), run targeted project checks (existing typecheck/lint scripts, test when relevant, py_compile for changed Python files), then run the verifier and skeptic subagents and return only confirmed findings. Set orchestrate=false for evidence only, or checks='none' to skip deterministic checks. Never edits files.",
         input: {
           type: "object",
           properties: {
@@ -94,6 +190,22 @@ export default Plugin.define({
               description:
                 "The original user requirement/task these changes must satisfy",
             },
+            checks: {
+              type: "string",
+              enum: ["auto", "none"],
+              description:
+                "auto (default): run targeted checks detected in the project. none: skip deterministic checks.",
+            },
+            includeTests: {
+              type: "boolean",
+              description:
+                "Also run the package test script when present (default: only when changed files look test-related).",
+            },
+            orchestrate: {
+              type: "boolean",
+              description:
+                "Run verifier and skeptic child sessions (default true). Set false to return evidence and checks only.",
+            },
           },
           required: [],
           additionalProperties: false,
@@ -101,13 +213,12 @@ export default Plugin.define({
         options: { namespace: "verifier", codemode: true },
         execute: async (input: any, context: any) => {
           const sessionID: string | undefined = context?.sessionID
-          const files = sessionID
-            ? [...(editedFiles.get(sessionID) ?? [])]
-            : [...new Set([...editedFiles.values()].flatMap((s) => [...s]))]
+          await loadTracked(sessionID)
+          const { files, scoped } = scopedTrackedFiles(editedFiles, sessionID)
 
           let status = "unavailable"
           try {
-            status = truncate(stringify(await ctx.vcs.status()), MAX_STATUS_CHARS)
+            status = truncate(stringifyValue(await ctx.vcs.status()), MAX_STATUS_CHARS)
           } catch (error) {
             status = `unavailable: ${errorText(error)}`
           }
@@ -115,33 +226,50 @@ export default Plugin.define({
           let diff = "unavailable"
           try {
             diff = truncate(
-              stringify(await ctx.vcs.diff({ mode: "working", context: 3 })),
+              stringifyValue(await ctx.vcs.diff({ mode: "working", context: 3 })),
               MAX_DIFF_CHARS,
             )
           } catch (error) {
             diff = `unavailable: ${errorText(error)}`
           }
 
-          try {
-            await context?.progress?.({ status: "verifier evidence gathered" })
-          } catch {
-            // Progress reporting is best-effort only.
-          }
+          const trackedContents = await readTrackedContents(
+            files,
+            ctx.location.directory,
+          )
+
+          const checksSummary =
+            input?.checks === "none"
+              ? "Skipped by request (checks: none)."
+              : await runTargetedChecks({
+                  directory: ctx.location.directory,
+                  changedFiles: files,
+                  includeTests:
+                    input?.includeTests === true || hasTestLikePath(files),
+                  signal: context?.signal,
+                })
 
           const requirement =
             typeof input?.requirement === "string" && input.requirement.trim()
               ? input.requirement.trim()
               : "(not provided — state the original requirement when you spawn the verifier)"
 
-          const content = [
-            "# Verification evidence",
-            "",
+          try {
+            await context?.progress?.({ status: "verifier evidence and checks gathered" })
+          } catch {
+            // Progress reporting is best-effort only.
+          }
+
+          const evidence = [
             `Requirement: ${requirement}`,
             "",
             sessionID
               ? "## Files edited in this session (plugin-tracked)"
               : "## Files edited in tracked sessions (calling session unknown; plugin-tracked)",
             files.length ? files.map((f) => `- ${f}`).join("\n") : "(none tracked)",
+            trackedContents
+              ? `\n## Tracked file contents (bounded)\n${trackedContents}`
+              : "",
             "",
             "## VCS status",
             status,
@@ -149,26 +277,91 @@ export default Plugin.define({
             "## Working diff (truncated)",
             diff,
             "",
-            "Note: the working diff may omit contents of untracked files; read tracked paths above directly when needed.",
+            "Note: the working diff may omit contents of untracked files; tracked file contents above cover newly created tracked files.",
             "",
-            "## Next steps",
-            VERIFY_WORKFLOW,
+            "## Targeted checks",
+            checksSummary,
           ].join("\n")
 
-          return { content }
+          let verifierText = ""
+          let skepticText = ""
+          let orchestrationError = ""
+          if (input?.orchestrate !== false) {
+            try {
+              verifierText = await runReviewAgent(
+                "verifier",
+                "Verifier review",
+                [
+                  "Review the changes below against the requirement. Do not call verifier_check or spawn subagents. Use read tools only if a tracked file needs a closer look. Return VERIFIED or confirmed issues only.",
+                  "",
+                  evidence,
+                ].join("\n"),
+                sessionID,
+              )
+            } catch (error) {
+              orchestrationError = `verifier unavailable: ${errorText(error)}`
+            }
+            if (verifierText) {
+              try {
+                skepticText = await runReviewAgent(
+                  "skeptic",
+                  "Skeptic review",
+                  [
+                    "Try to refute each verifier finding below using only the evidence. Return only confirmed, actionable issues, or NO CONFIRMED ISSUES.",
+                    "",
+                    evidence,
+                    "",
+                    "## Verifier findings",
+                    verifierText,
+                  ].join("\n"),
+                  sessionID,
+                )
+              } catch (error) {
+                orchestrationError = `skeptic unavailable: ${errorText(error)}`
+              }
+            }
+          }
+
+          const sections = [`# Verification evidence`, "", evidence, ""]
+          if (input?.orchestrate !== false) {
+            sections.push(
+              "## Verifier findings",
+              verifierText || "not run",
+              "",
+            )
+            if (orchestrationError) {
+              sections.push("## Orchestration error", orchestrationError, "")
+            }
+            sections.push(
+              "## Skeptic verdict (confirmed issues only)",
+              skepticText || "not run",
+              "",
+            )
+          }
+          sections.push("## Next steps", VERIFY_WORKFLOW)
+
+          return { content: sections.join("\n") }
         },
       })
     })
 
-    await ctx.tool.hook("execute.after", (event: any) => {
+    await ctx.tool.hook("execute.after", async (event: any) => {
       if (event?.status !== "completed") return
       if (event?.tool !== "edit" && event?.tool !== "write") return
       const file =
         event?.input?.path ?? event?.input?.filePath ?? event?.input?.file
       if (typeof file !== "string" || !file) return
       const sessionID = typeof event?.sessionID === "string" ? event.sessionID : "default"
+      await loadTracked(sessionID)
       if (!editedFiles.has(sessionID)) editedFiles.set(sessionID, new Set())
-      editedFiles.get(sessionID)!.add(file)
+      const set = editedFiles.get(sessionID)!
+      set.add(file)
+      if (set.size > MAX_TRACKED_FILES) {
+        for (const oldest of [...set].slice(0, set.size - MAX_TRACKED_FILES)) {
+          set.delete(oldest)
+        }
+      }
+      await persistTracked(sessionID)
     })
 
     await ctx.command.transform((editor) => {

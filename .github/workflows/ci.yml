@@ -1,0 +1,16 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+      - run: bun install
+      - run: bun test
+      - name: Build check (bundle plugin entry, SDK external)
+        run: bun build src/index.ts --external @opencode/plugin --outfile /tmp/opencode-verifier.js
