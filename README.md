@@ -47,6 +47,32 @@ For local development, copy `src/` into your project's
 Both agents have `edit` and `shell` permissions denied, so read-only is
 enforced by the permission system, not just by prompt instructions.
 
+## Auto-verify (default on)
+
+When the plugin tracks edit/write changes in a session, it automatically
+verifies them when the session goes idle — no manual call needed. It stays
+silent when clean; if confirmed issues (or an orchestration failure) are
+found, it injects a synthetic message into the session so the agent can fix
+or report them. Anti-loop guards: a signature of the tracked files
+(path + size + mtime) and a per-session cooldown (default 3 minutes) prevent
+repeat runs on unchanged work.
+
+Disable or tune it with plugin options:
+
+```jsonc
+{
+  "plugins": [
+    {
+      "package": "github:pouya-nasiri-2008/opencode-verifier#main",
+      "options": { "autoVerify": false, "autoVerifyCooldownMs": 60000 }
+    }
+  ]
+}
+```
+
+Set `"debug": true` in the options above for verbose auto-verify logs
+(default false; subscription/verification failures are always logged).
+
 ## Targeted checks
 
 Detected from the project itself, with per-check timeouts:
@@ -68,6 +94,9 @@ Unavailable tools are reported as such, never silently skipped.
   a given OpenCode build, the tool degrades to evidence + checks with
   manual-review instructions.
 - Go/Rust-specific check detection is not built in yet.
+- Auto-verify runs only while the server is running and the session goes
+  idle; its cooldown may skip an immediate re-verify after fixes (manual
+  `/verify` is always available).
 
 ## License
 

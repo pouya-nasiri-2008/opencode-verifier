@@ -2,8 +2,11 @@ import { describe, expect, test } from "bun:test"
 import {
   autoPackageScripts,
   extractAssistantText,
+  extractLastUserText,
+  extractSection,
   formatResult,
   hasTestLikePath,
+  isCleanVerdict,
   isProbablyText,
   isTextExtension,
   scopedTrackedFiles,
@@ -70,6 +73,37 @@ describe("extractAssistantText", () => {
       },
     ]
     expect(extractAssistantText(messages)).toBe("VERIFIED clean")
+  })
+
+  test("extractLastUserText returns the last user text only", () => {
+    const messages = [
+      { role: "user", content: [{ type: "text", text: "first" }] },
+      { role: "assistant", content: [{ type: "text", text: "ok" }] },
+      { type: "user", parts: [{ type: "text", text: "second" }] },
+    ]
+    expect(extractLastUserText(messages)).toBe("second")
+  })
+
+  test("extractSection returns one known report section body", () => {
+    const text = "# H\n\n## Verifier findings\nfoo\n## Next steps\nbar\n"
+    expect(extractSection(text, "## Verifier findings")).toBe("foo")
+    expect(extractSection(text, "## Missing")).toBe("")
+  })
+
+  test("extractSection preserves embedded ## headings from model output", () => {
+    const text =
+      "## Skeptic verdict (confirmed issues only)\n## Confirmed issues\n1. bad\n## Next steps\nx\n"
+    expect(
+      extractSection(text, "## Skeptic verdict (confirmed issues only)"),
+    ).toBe("## Confirmed issues\n1. bad")
+  })
+
+  test("isCleanVerdict requires an anchored clean marker", () => {
+    expect(isCleanVerdict("No confirmed issues.")).toBe(true)
+    expect(isCleanVerdict("VERIFIED - checked the diff")).toBe(true)
+    expect(isCleanVerdict("not VERIFIED - found issues")).toBe(false)
+    expect(isCleanVerdict("CONFIRMED ISSUES\n1. bad")).toBe(false)
+    expect(isCleanVerdict("")).toBe(false)
   })
 
   test("returns empty string when there is no assistant text", () => {

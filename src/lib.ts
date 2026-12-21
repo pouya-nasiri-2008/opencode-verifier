@@ -33,38 +33,40 @@ export function scopedTrackedFiles(
   return { files: [...all], scoped: false }
 }
 
-/** Extract the last assistant text from a session context message list. */
-export function extractAssistantText(messages: unknown): string {
+function messageList(messages: unknown): any[] {
   const list: any[] = Array.isArray(messages)
     ? messages
     : ((messages as any)?.data ?? [])
-  if (!Array.isArray(list)) return ""
+  return Array.isArray(list) ? list : []
+}
 
-  // Only genuine text parts count: reasoning and tool parts in assistant
-  // messages must never leak into the extracted verifier/skeptic answer.
-  const collectTextParts = (value: any, out: string[]): void => {
-    if (typeof value === "string") {
-      out.push(value)
-      return
-    }
-    if (!Array.isArray(value)) return
-    for (const part of value) {
-      if (typeof part === "string") {
-        out.push(part)
-      } else if (
-        part &&
-        typeof part === "object" &&
-        (part.type === "text" || part.type === undefined)
-      ) {
-        if (typeof part.text === "string") out.push(part.text)
-        else if (typeof part.content === "string") out.push(part.content)
-      }
+// Only genuine text parts count: reasoning and tool parts must never leak
+// into extracted assistant/user text.
+function collectTextParts(value: any, out: string[]): void {
+  if (typeof value === "string") {
+    out.push(value)
+    return
+  }
+  if (!Array.isArray(value)) return
+  for (const part of value) {
+    if (typeof part === "string") {
+      out.push(part)
+    } else if (
+      part &&
+      typeof part === "object" &&
+      (part.type === "text" || part.type === undefined)
+    ) {
+      if (typeof part.text === "string") out.push(part.text)
+      else if (typeof part.content === "string") out.push(part.content)
     }
   }
+}
 
+function extractLastMessageText(messages: unknown, kind: "assistant" | "user"): string {
+  const list = messageList(messages)
   for (let i = list.length - 1; i >= 0; i--) {
     const message = list[i]
-    if (message?.role !== "assistant" && message?.type !== "assistant") continue
+    if (message?.role !== kind && message?.type !== kind) continue
     const out: string[] = []
     collectTextParts(message.parts ?? message.content, out)
     if (!out.length && typeof message.text === "string") out.push(message.text)
@@ -72,6 +74,51 @@ export function extractAssistantText(messages: unknown): string {
     if (text) return text
   }
   return ""
+}
+
+/** Extract the last assistant text from a session context message list. */
+export function extractAssistantText(messages: unknown): string {
+  return extractLastMessageText(messages, "assistant")
+}
+
+/** Extract the last user text from a session context message list. */
+export function extractLastUserText(messages: unknown): string {
+  return extractLastMessageText(messages, "user")
+}
+
+const REPORT_HEADINGS = [
+  "## Files edited",
+  "## Tracked file contents",
+  "## VCS status",
+  "## Working diff",
+  "## Targeted checks",
+  "## Verifier findings",
+  "## Orchestration error",
+  "## Skeptic verdict",
+  "## Next steps",
+]
+
+/**
+ * Return the body of a known report section, trimmed. Stops only at the next
+ * known report heading (by prefix), so free-form model output containing its
+ * own `## ` headings inside a section is preserved intact.
+ */
+export function extractSection(text: string, heading: string): string {
+  const start = text.indexOf(heading)
+  if (start < 0) return ""
+  const rest = text.slice(start + heading.length)
+  let end = rest.length
+  for (const known of REPORT_HEADINGS) {
+    if (heading.startsWith(known) || known.startsWith(heading)) continue
+    const at = rest.indexOf(`\n${known}`)
+    if (at >= 0 && at < end) end = at
+  }
+  return rest.slice(0, end).trim()
+}
+
+/** A skeptic verdict is clean only when it starts with the clean marker. */
+export function isCleanVerdict(verdict: string): boolean {
+  return /^(NO CONFIRMED ISSUES|VERIFIED)\b/i.test(verdict.trim())
 }
 
 /** Existing lint/typecheck scripts; test only when asked or clearly relevant. */

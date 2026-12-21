@@ -1,10 +1,12 @@
 import { Plugin } from "@opencode/plugin"
-import { readFile } from "node:fs/promises"
+import { readFile, stat } from "node:fs/promises"
 import { isAbsolute, join } from "node:path"
 import {
   errorText,
   extractAssistantText,
+  extractLastUserText,
   hasTestLikePath,
+  isCleanVerdict,
   isProbablyText,
   isTextExtension,
   runTargetedChecks,
@@ -39,7 +41,7 @@ const SKEPTIC_SYSTEM = [
 
 const VERIFY_WORKFLOW = [
   "Run the verification workflow now, without making unrelated changes:",
-  "1. Call verifier_check with the original requirement for this work. It gathers evidence, runs targeted checks, and runs the verifier and skeptic subagents, returning only confirmed findings.",
+  "1. Call verifier_check with the original requirement for this work. It gathers evidence, runs targeted checks, and runs the verifier and skeptic subagents, returning only confirmed findings. (Auto-verify may already have run on session idle; calling again is still allowed.)",
   "2. If verifier_check reports orchestration unavailable, spawn the verifier subagent yourself (or a general-purpose subagent acting as verifier) with the requirement and evidence, keep it read-only, then pass findings to the skeptic subagent.",
   "3. Only if the original task asked for fixes, fix confirmed issues and re-verify once; otherwise report findings and make no edits.",
   "Final report: checks run and results, confirmed issues fixed or unresolved, and residual risk. Do not claim verified for anything you did not actually check.",
@@ -49,6 +51,34 @@ export default Plugin.define({
   id: "verifier",
   async setup(ctx) {
     const editedFiles = new Map<string, Set<string>>()
+    const autoRunning = new Set<string>()
+    const lastAutoSignature = new Map<string, string>()
+    const lastAutoRunAt = new Map<string, number>()
+
+    async function trackedSignature(files: string[]): Promise<string> {
+      const parts: string[] = []
+      for (const file of files.slice(0, MAX_TRACKED_FILES)) {
+        const absolute = isAbsolute(file) ? file : join(ctx.location.directory, file)
+        try {
+          const info = await stat(absolute)
+          parts.push(`${file}:${info.size}:${Math.floor(info.mtimeMs)}`)
+        } catch {
+          parts.push(`${file}:missing`)
+        }
+      }
+      return parts.join("\n")
+    }
+
+    async function inferRequirement(sessionID: string): Promise<string> {
+      try {
+        const messages = await ctx.session.context({ sessionID })
+        const text = extractLastUserText(messages)
+        if (text) return truncate(text, 2000)
+      } catch {
+        // Fall through to the generic auto-verify requirement.
+      }
+      return "(auto-verify: infer the intended task from the session context and diff; check consistency, completeness, and no regressions)"
+    }
 
     async function loadTracked(sessionID?: string): Promise<void> {
       if (!sessionID || editedFiles.has(sessionID)) return
@@ -173,48 +203,19 @@ export default Plugin.define({
       })
     })
 
-    await ctx.tool.transform((editor) => {
-      editor.namespace({
-        name: "verifier",
-        description: "Read-only verification of recent changes",
-      })
-      editor.add({
-        name: "check",
-        description:
-          "Verify recent changes end-to-end: gather read-only evidence (session-tracked edited files and their contents, VCS status, working diff), run targeted project checks (existing typecheck/lint scripts, test when relevant, py_compile for changed Python files), then run the verifier and skeptic subagents and return only confirmed findings. Set orchestrate=false for evidence only, or checks='none' to skip deterministic checks. Never edits files.",
-        input: {
-          type: "object",
-          properties: {
-            requirement: {
-              type: "string",
-              description:
-                "The original user requirement/task these changes must satisfy",
-            },
-            checks: {
-              type: "string",
-              enum: ["auto", "none"],
-              description:
-                "auto (default): run targeted checks detected in the project. none: skip deterministic checks.",
-            },
-            includeTests: {
-              type: "boolean",
-              description:
-                "Also run the package test script when present (default: only when changed files look test-related).",
-            },
-            orchestrate: {
-              type: "boolean",
-              description:
-                "Run verifier and skeptic child sessions (default true). Set false to return evidence and checks only.",
-            },
-          },
-          required: [],
-          additionalProperties: false,
-        },
-        options: { namespace: "verifier", codemode: true },
-        execute: async (input: any, context: any) => {
+    async function runVerification(
+      input: any,
+      context: any,
+    ): Promise<{
+      report: string
+      verifierText: string
+      skepticText: string
+      orchestrationError: string
+    }> {
           const sessionID: string | undefined = context?.sessionID
           await loadTracked(sessionID)
           const { files, scoped } = scopedTrackedFiles(editedFiles, sessionID)
+          const signature = sessionID ? await trackedSignature(files) : ""
 
           let status = "unavailable"
           try {
@@ -340,8 +341,64 @@ export default Plugin.define({
           }
           sections.push("## Next steps", VERIFY_WORKFLOW)
 
-          return { content: sections.join("\n") }
+          if (
+            sessionID &&
+            input?.orchestrate !== false &&
+            verifierText &&
+            skepticText &&
+            !orchestrationError
+          ) {
+            lastAutoSignature.set(sessionID, signature)
+          }
+          return {
+            report: sections.join("\n"),
+            verifierText,
+            skepticText,
+            orchestrationError,
+          }
+    }
+
+    await ctx.tool.transform((editor) => {
+      editor.namespace({
+        name: "verifier",
+        description: "Read-only verification of recent changes",
+      })
+      editor.add({
+        name: "check",
+        description:
+          "Verify recent changes end-to-end: gather read-only evidence (session-tracked edited files and their contents, VCS status, working diff), run targeted project checks (existing typecheck/lint scripts, test when relevant, py_compile for changed Python files), then run the verifier and skeptic subagents and return only confirmed findings. Set orchestrate=false for evidence only, or checks='none' to skip deterministic checks. Never edits files.",
+        input: {
+          type: "object",
+          properties: {
+            requirement: {
+              type: "string",
+              description:
+                "The original user requirement/task these changes must satisfy",
+            },
+            checks: {
+              type: "string",
+              enum: ["auto", "none"],
+              description:
+                "auto (default): run targeted checks detected in the project. none: skip deterministic checks.",
+            },
+            includeTests: {
+              type: "boolean",
+              description:
+                "Also run the package test script when present (default: only when changed files look test-related).",
+            },
+            orchestrate: {
+              type: "boolean",
+              description:
+                "Run verifier and skeptic child sessions (default true). Set false to return evidence and checks only.",
+            },
+          },
+          required: [],
+          additionalProperties: false,
         },
+        options: { namespace: "verifier", codemode: true },
+        execute: async (input: any, context: any) => ({
+          content: (await runVerification(input, context)).report,
+        }),
       })
     })
 
@@ -381,6 +438,85 @@ export default Plugin.define({
       })
     })
 
-    return () => editedFiles.clear()
+    const autoOptions: any = (ctx as any).options ?? {}
+    const autoEnabled = autoOptions.autoVerify !== false
+    const cooldownMs =
+      typeof autoOptions.autoVerifyCooldownMs === "number" &&
+      autoOptions.autoVerifyCooldownMs > 0
+        ? autoOptions.autoVerifyCooldownMs
+        : 180_000
+    const controller = new AbortController()
+    const debugLog = (msg: string) => {
+      if (autoOptions.debug === true) console.log(`[verifier] ${msg}`)
+    }
+
+    if (autoEnabled) {
+      void (async () => {
+        try {
+          debugLog("auto-verify subscription started")
+          for await (const event of ctx.event.subscribe({
+            types: ["session.idle", "session.execution.succeeded"],
+            signal: controller.signal,
+          } as any)) {
+            const sid: string | undefined = (event as any)?.data?.sessionID
+            if (!sid || autoRunning.has(sid)) continue
+            await loadTracked(sid)
+            const { files } = scopedTrackedFiles(editedFiles, sid)
+            if (!files.length) continue
+            const signature = await trackedSignature(files)
+            debugLog(
+              `auto-verify event session=${sid} files=${files.length} sigMatch=${lastAutoSignature.get(sid) === signature} cooldownLeftMs=${Math.max(0, (lastAutoRunAt.get(sid) ?? 0) + cooldownMs - Date.now())}`,
+            )
+            if (lastAutoSignature.get(sid) === signature) continue
+            if (Date.now() - (lastAutoRunAt.get(sid) ?? 0) < cooldownMs) continue
+
+            autoRunning.add(sid)
+            lastAutoRunAt.set(sid, Date.now())
+            debugLog(`auto-verify started session=${sid} files=${files.length}`)
+            try {
+              const { verifierText, skepticText, orchestrationError } =
+                await runVerification(
+                  { requirement: await inferRequirement(sid) },
+                  { sessionID: sid },
+                )
+              const clean = !orchestrationError && isCleanVerdict(skepticText)
+              debugLog(`auto-verify done session=${sid} clean=${clean}`)
+              if (!clean) {
+                const findings = orchestrationError
+                  ? `Orchestration error:\n${orchestrationError}\n\nVerifier findings (unfiltered):\n${verifierText}`
+                  : skepticText
+                if (findings) {
+                  await ctx.session
+                    .synthetic({
+                      sessionID: sid,
+                      text: [
+                        "[opencode-verifier auto-check] Auto-verification after your last turn found confirmed issues or an orchestration failure in the recent changes. Address only these findings; if the original task did not ask for fixes, report them to the user instead of changing code. Do not call verifier_check again unless you change more files.",
+                        "",
+                        findings,
+                      ].join("\n"),
+                    })
+                    .catch(() => {})
+                }
+              }
+            } catch (error) {
+              debugLog(`auto-verify failed session=${sid}: ${errorText(error)}`)
+            } finally {
+              autoRunning.delete(sid)
+            }
+          }
+        } catch (error) {
+          debugLog(`auto-verify subscription failed: ${errorText(error)}`)
+          // Aborted on unload, or event stream unavailable: manual /verify still works.
+        }
+      })()
+    }
+
+    return () => {
+      controller.abort()
+      editedFiles.clear()
+      autoRunning.clear()
+      lastAutoSignature.clear()
+      lastAutoRunAt.clear()
+    }
   },
 })
