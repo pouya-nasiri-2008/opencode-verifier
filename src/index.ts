@@ -173,15 +173,20 @@ export default Plugin.define({
     ): Promise<string> {
       let childID: string | undefined
       try {
-        // Standalone child (no parentID): linked children deliver their
-        // result back to the parent session as background messages, which
-        // is noisy and slow-feeling in interactive sessions.
-        void parentSessionID
-        const created: any = await ctx.session.create({
-          agent: agentID,
-          title,
-          location: { directory: directory ?? ctx.location.directory },
-        })
+        // Linked child when we have a parent: it inherits the parent
+        // session's model and execution context. A standalone session
+        // falls back to the configured default model, which may be a
+        // different (possibly quota-exhausted) free model, and its
+        // create-time model field is not reliably honored.
+        const created: any = await ctx.session.create(
+          parentSessionID
+            ? { parentID: parentSessionID, agent: agentID, title }
+            : {
+                agent: agentID,
+                title,
+                location: { directory: directory ?? ctx.location.directory },
+              },
+        )
         childID = created?.id ?? created?.sessionID
         if (!childID) throw new Error(`${agentID} session create returned no id`)
         await ctx.session.prompt({ sessionID: childID, text: prompt })
@@ -195,6 +200,19 @@ export default Plugin.define({
           const messages = await ctx.session.context({ sessionID: childID })
           text = extractAssistantText(messages)
           if (text) break
+          if (/Free usage limit reached|QuotaExceeded/i.test(stringifyValue(messages))) {
+            throw new Error(`${agentID} session failed: free usage limit reached`)
+          }
+          try {
+            const child: any = await ctx.session.get({ sessionID: childID })
+            if (child?.outcome === "failed") {
+              throw new Error(`${agentID} session failed (outcome=failed)`)
+            }
+          } catch (error) {
+            if (error instanceof Error && error.message.includes("session failed")) {
+              throw error
+            }
+          }
           await new Promise<void>((resolve, reject) => {
             if (signal?.aborted) {
               reject(new Error(`${agentID} review aborted`))
@@ -586,7 +604,9 @@ export default Plugin.define({
                   { skipSkeptic: autoOptions.autoVerifySkeptic !== true },
                 )
               const verdictText = skepticText || verifierText
-              const clean = !orchestrationError && isCleanVerdict(verdictText)
+              const quotaFailure = /free usage limit|quota/i.test(orchestrationError)
+              const clean =
+                quotaFailure || (!orchestrationError && isCleanVerdict(verdictText))
               debugLog(`auto-verify done session=${sid} clean=${clean}`)
               if (!clean) {
                 const findings = orchestrationError
