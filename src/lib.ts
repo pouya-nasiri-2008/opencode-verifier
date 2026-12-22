@@ -197,6 +197,37 @@ export function isCodeFile(filePath: string): boolean {
   return CODE_EXTENSIONS.has(ext)
 }
 
+const IGNORABLE_BASENAMES = new Set([
+  "package-lock.json",
+  "yarn.lock",
+  "pnpm-lock.yaml",
+  "bun.lockb",
+  "bun.lock",
+  "Cargo.lock",
+  "poetry.lock",
+  "composer.lock",
+])
+
+const IGNORABLE_SEGMENTS = new Set([
+  "node_modules",
+  "dist",
+  "build",
+  "target",
+  "__pycache__",
+  ".git",
+  ".next",
+  ".cache",
+])
+
+/** Lockfiles and generated/output paths are not worth auto-verifying. */
+export function isIgnorableForAutoVerify(filePath: string): boolean {
+  const normalized = filePath.replace(/\\/g, "/")
+  const segments = normalized.split("/")
+  const base = segments[segments.length - 1] ?? normalized
+  if (IGNORABLE_BASENAMES.has(base)) return true
+  return segments.some((segment) => IGNORABLE_SEGMENTS.has(segment))
+}
+
 export function isProbablyText(bytes: Uint8Array): boolean {
   const limit = Math.min(bytes.length, 8192)
   for (let i = 0; i < limit; i++) {

@@ -13,6 +13,7 @@ import {
   hasTestLikePath,
   isCleanVerdict,
   isCodeFile,
+  isIgnorableForAutoVerify,
   isProbablyText,
   isTextExtension,
   scopedTrackedFiles,
@@ -196,6 +197,14 @@ describe("path helpers", () => {
     expect(isCodeFile("notes.txt")).toBe(false)
     expect(isCodeFile("a/b.exe")).toBe(false)
     expect(isCodeFile("LICENSE")).toBe(false)
+  })
+
+  test("isIgnorableForAutoVerify skips lockfiles and generated paths", () => {
+    expect(isIgnorableForAutoVerify("package-lock.json")).toBe(true)
+    expect(isIgnorableForAutoVerify("a/node_modules/x.ts")).toBe(true)
+    expect(isIgnorableForAutoVerify("dist/bundle.js")).toBe(true)
+    expect(isIgnorableForAutoVerify("src/index.ts")).toBe(false)
+    expect(isIgnorableForAutoVerify("src/build-guides.md")).toBe(false)
   })
 
   test("isProbablyText rejects NUL bytes", () => {

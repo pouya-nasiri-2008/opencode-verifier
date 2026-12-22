@@ -9,6 +9,7 @@ import {
   hasTestLikePath,
   isCleanVerdict,
   isCodeFile,
+  isIgnorableForAutoVerify,
   isProbablyText,
   isTextExtension,
   runTargetedChecks,
@@ -57,6 +58,7 @@ export default Plugin.define({
     const autoRunning = new Set<string>()
     const lastAutoSignature = new Map<string, string>()
     const lastAutoRunAt = new Map<string, number>()
+    const lastQuotaFailureAt = new Map<string, number>()
 
     async function resolveSessionDirectory(
       sessionID?: string,
@@ -104,9 +106,9 @@ export default Plugin.define({
             .find((t) => t !== "") ?? ""
         if (text) return truncate(text, 2000)
       } catch {
-        // Fall through to the generic auto-verify requirement.
+        // No usable requirement text found.
       }
-      return "(auto-verify: infer the intended task from the session context and diff; check consistency, completeness, and no regressions)"
+      return ""
     }
 
     async function loadTracked(sessionID?: string): Promise<void> {
@@ -137,10 +139,15 @@ export default Plugin.define({
     async function readTrackedContents(
       files: string[],
       directory: string,
+      budgets: { maxFiles: number; perFile: number; total: number } = {
+        maxFiles: MAX_CONTENT_FILES,
+        perFile: MAX_CONTENT_CHARS_PER_FILE,
+        total: MAX_CONTENT_CHARS_TOTAL,
+      },
     ): Promise<string> {
       const sections: string[] = []
-      let budget = MAX_CONTENT_CHARS_TOTAL
-      for (const file of files.slice(0, MAX_CONTENT_FILES)) {
+      let budget = budgets.total
+      for (const file of files.slice(0, budgets.maxFiles)) {
         if (budget <= 0) break
         if (!isTextExtension(file)) continue
         const absolute = isAbsolute(file) ? file : join(directory, file)
@@ -151,7 +158,7 @@ export default Plugin.define({
           if (!isProbablyText(bytes)) continue
           const text = truncate(
             new TextDecoder().decode(bytes),
-            Math.min(MAX_CONTENT_CHARS_PER_FILE, budget),
+            Math.min(budgets.perFile, budget),
           )
           if (!text.trim()) continue
           sections.push(`### ${file}\n${text}`)
@@ -283,7 +290,7 @@ export default Plugin.define({
     async function runVerification(
       input: any,
       context: any,
-      options?: { skipSkeptic?: boolean },
+      options?: { skipSkeptic?: boolean; lightweight?: boolean },
     ): Promise<{
       report: string
       verifierText: string
@@ -297,7 +304,9 @@ export default Plugin.define({
           )
           await loadTracked(sessionID)
           const { files } = scopedTrackedFiles(editedFiles, sessionID)
-          const codeFiles = files.filter(isCodeFile)
+          const codeFiles = files.filter(
+            (f) => isCodeFile(f) && !isIgnorableForAutoVerify(f),
+          )
           const signature = sessionID
             ? await trackedSignature(codeFiles, sessionDir)
             : ""
@@ -338,7 +347,13 @@ export default Plugin.define({
             }
             let text = truncate(
               stringifyValue(raw),
-              kind === "status" ? MAX_STATUS_CHARS : MAX_DIFF_CHARS,
+              kind === "status"
+                ? options?.lightweight
+                  ? 2000
+                  : MAX_STATUS_CHARS
+                : options?.lightweight
+                  ? 8000
+                  : MAX_DIFF_CHARS,
             )
             if (Array.isArray(raw?.data) && raw.data.length === 0) {
               text += `\nNote: VCS reported no changes for ${usedDir}; if tracked files live in a nested repository, this may be the wrong directory.`
@@ -348,7 +363,17 @@ export default Plugin.define({
           const status = await vcsText("status")
           const diff = await vcsText("diff")
 
-          const trackedContents = await readTrackedContents(files, sessionDir)
+          const trackedContents = await readTrackedContents(
+            files,
+            sessionDir,
+            options?.lightweight
+              ? { maxFiles: 10, perFile: 4000, total: 12000 }
+              : {
+                  maxFiles: MAX_CONTENT_FILES,
+                  perFile: MAX_CONTENT_CHARS_PER_FILE,
+                  total: MAX_CONTENT_CHARS_TOTAL,
+                },
+          )
 
           const checksSummary =
             input?.checks === "none"
@@ -357,7 +382,8 @@ export default Plugin.define({
                   directory: sessionDir,
                   changedFiles: files,
                   includeTests:
-                    input?.includeTests === true || hasTestLikePath(files),
+                    options?.lightweight !== true &&
+                    (input?.includeTests === true || hasTestLikePath(files)),
                   signal: context?.signal,
                 })
 
@@ -580,7 +606,9 @@ export default Plugin.define({
             await loadTracked(sid)
             const { files } = scopedTrackedFiles(editedFiles, sid)
             if (!files.length) continue
-            const codeFiles = files.filter(isCodeFile)
+            const codeFiles = files.filter(
+            (f) => isCodeFile(f) && !isIgnorableForAutoVerify(f),
+          )
             if (!codeFiles.length) {
               debugLog(`auto-verify skip session=${sid}: no code files changed`)
               continue
@@ -592,6 +620,12 @@ export default Plugin.define({
             )
             if (lastAutoSignature.get(sid) === signature) continue
             if (Date.now() - (lastAutoRunAt.get(sid) ?? 0) < cooldownMs) continue
+            if (Date.now() - (lastQuotaFailureAt.get(sid) ?? 0) < 3600_000) continue
+            const requirementText = await inferRequirement(sid)
+            if (!requirementText) {
+              debugLog(`auto-verify skip session=${sid}: no specifiable requirement`)
+              continue
+            }
 
             autoRunning.add(sid)
             lastAutoRunAt.set(sid, Date.now())
@@ -599,12 +633,16 @@ export default Plugin.define({
             try {
               const { verifierText, skepticText, orchestrationError } =
                 await runVerification(
-                  { requirement: await inferRequirement(sid) },
+                  { requirement: requirementText },
                   { sessionID: sid },
-                  { skipSkeptic: autoOptions.autoVerifySkeptic !== true },
+                  {
+                    skipSkeptic: autoOptions.autoVerifySkeptic !== true,
+                    lightweight: true,
+                  },
                 )
               const verdictText = skepticText || verifierText
               const quotaFailure = /free usage limit|quota/i.test(orchestrationError)
+              if (quotaFailure) lastQuotaFailureAt.set(sid, Date.now())
               const clean =
                 quotaFailure || (!orchestrationError && isCleanVerdict(verdictText))
               debugLog(`auto-verify done session=${sid} clean=${clean}`)
@@ -644,6 +682,7 @@ export default Plugin.define({
       autoRunning.clear()
       lastAutoSignature.clear()
       lastAutoRunAt.clear()
+      lastQuotaFailureAt.clear()
     }
   },
 })
