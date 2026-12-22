@@ -54,8 +54,11 @@ verifies them when the session goes idle — no manual call needed. It stays
 silent when clean; if confirmed issues (or an orchestration failure) are
 found, it injects a synthetic message into the session so the agent can fix
 or report them. Anti-loop guards: a signature of the tracked files
-(path + size + mtime) and a per-session cooldown (default 3 minutes) prevent
-repeat runs on unchanged work.
+(path + size + mtime) and a per-session cooldown (default 10 minutes) prevent
+repeat runs on unchanged work. Auto-verify is intentionally lightweight: it
+runs only the verifier (the skeptic stays in the manual `/verify` path,
+unless `autoVerifySkeptic: true`) using standalone child sessions, so it
+adds no background notifications to the parent session.
 
 Disable or tune it with plugin options:
 

@@ -170,15 +170,15 @@ export default Plugin.define({
       let childID: string | undefined
       let timer: ReturnType<typeof setTimeout> | undefined
       try {
-        const created: any = await ctx.session.create(
-          parentSessionID
-            ? { parentID: parentSessionID, agent: agentID, title }
-            : {
-                agent: agentID,
-                title,
-                location: { directory: directory ?? ctx.location.directory },
-              },
-        )
+        // Standalone child (no parentID): linked children deliver their
+        // result back to the parent session as background messages, which
+        // is noisy and slow-feeling in interactive sessions.
+        void parentSessionID
+        const created: any = await ctx.session.create({
+          agent: agentID,
+          title,
+          location: { directory: directory ?? ctx.location.directory },
+        })
         childID = created?.id ?? created?.sessionID
         if (!childID) throw new Error(`${agentID} session create returned no id`)
         await ctx.session.prompt({ sessionID: childID, text: prompt })
@@ -243,6 +243,7 @@ export default Plugin.define({
     async function runVerification(
       input: any,
       context: any,
+      options?: { skipSkeptic?: boolean },
     ): Promise<{
       report: string
       verifierText: string
@@ -370,7 +371,7 @@ export default Plugin.define({
             } catch (error) {
               orchestrationError = `verifier unavailable: ${errorText(error)}`
             }
-            if (verifierText) {
+            if (verifierText && options?.skipSkeptic !== true) {
               try {
                 skepticText = await runReviewAgent(
                   "skeptic",
@@ -402,11 +403,13 @@ export default Plugin.define({
             if (orchestrationError) {
               sections.push("## Orchestration error", orchestrationError, "")
             }
-            sections.push(
-              "## Skeptic verdict (confirmed issues only)",
-              skepticText || "not run",
-              "",
-            )
+            if (options?.skipSkeptic !== true) {
+              sections.push(
+                "## Skeptic verdict (confirmed issues only)",
+                skepticText || "not run",
+                "",
+              )
+            }
           }
           sections.push("## Next steps", VERIFY_WORKFLOW)
 
@@ -414,7 +417,7 @@ export default Plugin.define({
             sessionID &&
             input?.orchestrate !== false &&
             verifierText &&
-            skepticText &&
+            (skepticText || options?.skipSkeptic === true) &&
             !orchestrationError
           ) {
             lastAutoSignature.set(sessionID, signature)
@@ -513,7 +516,7 @@ export default Plugin.define({
       typeof autoOptions.autoVerifyCooldownMs === "number" &&
       autoOptions.autoVerifyCooldownMs > 0
         ? autoOptions.autoVerifyCooldownMs
-        : 180_000
+        : 600_000
     const controller = new AbortController()
     const debugLog = (msg: string) => {
       if (autoOptions.debug === true) console.log(`[verifier] ${msg}`)
@@ -548,13 +551,15 @@ export default Plugin.define({
                 await runVerification(
                   { requirement: await inferRequirement(sid) },
                   { sessionID: sid },
+                  { skipSkeptic: autoOptions.autoVerifySkeptic !== true },
                 )
-              const clean = !orchestrationError && isCleanVerdict(skepticText)
+              const verdictText = skepticText || verifierText
+              const clean = !orchestrationError && isCleanVerdict(verdictText)
               debugLog(`auto-verify done session=${sid} clean=${clean}`)
               if (!clean) {
                 const findings = orchestrationError
                   ? `Orchestration error:\n${orchestrationError}\n\nVerifier findings (unfiltered):\n${verifierText}`
-                  : skepticText
+                  : verdictText
                 if (findings) {
                   await ctx.session
                     .synthetic({
