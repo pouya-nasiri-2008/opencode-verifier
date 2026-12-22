@@ -88,6 +88,8 @@ Detected from the project itself, with per-check timeouts:
 - `package.json` scripts: `typecheck` and `lint` when present, plus `test`
   when requested or when changed files look test-related.
 - Changed Python files: `python -m py_compile` (falls back to `py -3`).
+- Changed Go files: `go vet ./...` in the owning `go.mod` module.
+- Changed Rust files: `cargo check` in the owning `Cargo.toml` crate.
 - Checks and VCS evidence are resolved against the edited project root (the
   nearest `package.json`/repository above the changed files), not just the
   session directory, so nested repos in a parent workspace still verify.
@@ -104,7 +106,8 @@ Unavailable tools are reported as such, never silently skipped.
   skeptic and removes them afterwards. If child sessions are unavailable in
   a given OpenCode build, the tool degrades to evidence + checks with
   manual-review instructions.
-- Go/Rust-specific check detection is not built in yet.
+- Go/Rust checks are module-level (`go vet ./...`, `cargo check`), not
+  per-file.
 - Auto-verify runs only while the server is running and the session goes
   idle; its cooldown may skip an immediate re-verify after fixes (manual
   `/verify` is always available).

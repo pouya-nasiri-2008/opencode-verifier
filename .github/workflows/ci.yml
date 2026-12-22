@@ -12,5 +12,6 @@ jobs:
       - uses: oven-sh/setup-bun@v2
       - run: bun install
       - run: bun test
+      - run: bun run typecheck
       - name: Build check (bundle plugin entry, SDK external)
         run: bun build src/index.ts --external @opencode/plugin --outfile /tmp/opencode-verifier.js

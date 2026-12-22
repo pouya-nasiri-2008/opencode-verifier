@@ -8,6 +8,7 @@ import {
   extractAssistantText,
   extractLastUserText,
   extractUserTexts,
+  findMarkerRoots,
   findProjectRoots,
   formatResult,
   hasTestLikePath,
@@ -99,6 +100,20 @@ describe("extractAssistantText", () => {
       { type: "user", parts: [{ type: "text", text: "second" }] },
     ]
     expect(extractUserTexts(messages)).toEqual(["first", "second"])
+  })
+
+  test("findMarkerRoots finds go.mod/Cargo.toml roots above changed files", async () => {
+    const root = await mkdtemp(join(tmpdir(), "ov-marker-"))
+    try {
+      await writeFile(join(root, "go.mod"), "module example.com/x\n", "utf8")
+      await writeFile(join(root, "Cargo.toml"), "[package]\n", "utf8")
+      const nestedGo = join(root, "cmd", "app", "main.go")
+      const nestedRs = join(root, "src", "lib.rs")
+      expect(await findMarkerRoots(root, [nestedGo], "go.mod")).toEqual([root])
+      expect(await findMarkerRoots(root, [nestedRs], "Cargo.toml")).toEqual([root])
+    } finally {
+      await rm(root, { recursive: true, force: true })
+    }
   })
 
   test("ancestorDirs walks nearest-first", () => {

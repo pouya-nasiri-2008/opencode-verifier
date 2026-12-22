@@ -338,12 +338,13 @@ export function ancestorDirs(filePath: string, maxLevels = 8): string[] {
 }
 
 /**
- * Project roots (dirs containing package.json) for the given base directory
- * and changed files, nearest root per file, deduped in discovery order.
+ * Roots (dirs containing `marker`) for the given base directory and changed
+ * files, nearest root per file, deduped in discovery order.
  */
-export async function findProjectRoots(
+export async function findMarkerRoots(
   directory: string,
   changedFiles: string[],
+  marker: string,
 ): Promise<string[]> {
   const roots: string[] = []
   const seen = new Set<string>()
@@ -351,10 +352,10 @@ export async function findProjectRoots(
     if (seen.has(dir)) return
     seen.add(dir)
     try {
-      await access(join(dir, "package.json"))
+      await access(join(dir, marker))
       roots.push(dir)
     } catch {
-      // No package.json here; keep walking from changed files.
+      // No marker here; keep walking from changed files.
     }
   }
   await consider(directory)
@@ -368,10 +369,19 @@ export async function findProjectRoots(
   return roots
 }
 
+/** Project roots (dirs containing package.json) for base dir + changed files. */
+export async function findProjectRoots(
+  directory: string,
+  changedFiles: string[],
+): Promise<string[]> {
+  return findMarkerRoots(directory, changedFiles, "package.json")
+}
+
 /**
  * Run targeted, project-local checks only: existing typecheck/lint (and test
  * when relevant/requested) scripts from package.json, plus py_compile for
- * changed Python files. Never throws; unavailable tools are reported.
+ * changed Python files, go vet for Go modules, and cargo check for Rust
+ * crates. Never throws; unavailable tools are reported.
  */
 export async function runTargetedChecks(input: {
   directory: string
@@ -438,7 +448,41 @@ export async function runTargetedChecks(input: {
     }
   }
 
+  if (input.changedFiles.some((f) => f.toLowerCase().endsWith(".go"))) {
+    const goRoots = await findMarkerRoots(
+      input.directory,
+      input.changedFiles,
+      "go.mod",
+    )
+    for (const root of goRoots) {
+      const result = await execCommand("go", ["vet", "./..."], {
+        cwd: root,
+        timeoutMs,
+        signal: input.signal,
+      })
+      const label = goRoots.length > 1 ? `go vet (${root})` : "go vet ./..."
+      lines.push(formatResult(label, result))
+    }
+  }
+
+  if (input.changedFiles.some((f) => f.toLowerCase().endsWith(".rs"))) {
+    const cargoRoots = await findMarkerRoots(
+      input.directory,
+      input.changedFiles,
+      "Cargo.toml",
+    )
+    for (const root of cargoRoots) {
+      const result = await execCommand("cargo", ["check"], {
+        cwd: root,
+        timeoutMs,
+        signal: input.signal,
+      })
+      const label = cargoRoots.length > 1 ? `cargo check (${root})` : "cargo check"
+      lines.push(formatResult(label, result))
+    }
+  }
+
   return lines.length
     ? lines.join("\n")
-    : "No targeted checks detected (no matching package.json scripts and no changed Python files)."
+    : "No targeted checks detected (no matching package.json scripts and no changed Python/Go/Rust files)."
 }
