@@ -166,9 +166,9 @@ export default Plugin.define({
       prompt: string,
       parentSessionID?: string,
       directory?: string,
+      signal?: AbortSignal,
     ): Promise<string> {
       let childID: string | undefined
-      let timer: ReturnType<typeof setTimeout> | undefined
       try {
         // Standalone child (no parentID): linked children deliver their
         // result back to the parent session as background messages, which
@@ -182,18 +182,38 @@ export default Plugin.define({
         childID = created?.id ?? created?.sessionID
         if (!childID) throw new Error(`${agentID} session create returned no id`)
         await ctx.session.prompt({ sessionID: childID, text: prompt })
-        await Promise.race([
-          ctx.session.wait({ sessionID: childID }),
-          new Promise((_, reject) => {
-            timer = setTimeout(
-              () => reject(new Error(`${agentID} review timed out after 300s`)),
-              300_000,
-            )
-          }),
-        ])
-        const messages = await ctx.session.context({ sessionID: childID })
-        const text = extractAssistantText(messages)
-        if (!text) throw new Error(`${agentID} session returned no text`)
+        // Poll the child context until its assistant text lands. A single
+        // wait() can return before a standalone session starts executing,
+        // leaving no text to extract.
+        const deadline = Date.now() + 180_000
+        let text = ""
+        while (Date.now() < deadline) {
+          if (signal?.aborted) throw new Error(`${agentID} review aborted`)
+          const messages = await ctx.session.context({ sessionID: childID })
+          text = extractAssistantText(messages)
+          if (text) break
+          await new Promise<void>((resolve, reject) => {
+            if (signal?.aborted) {
+              reject(new Error(`${agentID} review aborted`))
+              return
+            }
+            let t: ReturnType<typeof setTimeout>
+            const onAbort = () => {
+              clearTimeout(t)
+              reject(new Error(`${agentID} review aborted`))
+            }
+            t = setTimeout(() => {
+              signal?.removeEventListener("abort", onAbort)
+              resolve()
+            }, 2000)
+            signal?.addEventListener("abort", onAbort, { once: true })
+          })
+        }
+        if (!text) {
+          throw new Error(
+            `${agentID} session returned no text within 180s (session=${childID})`,
+          )
+        }
         return text
       } catch (error) {
         if (childID) {
@@ -205,7 +225,6 @@ export default Plugin.define({
         }
         throw error
       } finally {
-        if (timer) clearTimeout(timer)
         if (childID) {
           try {
             await ctx.session.remove({ sessionID: childID })
@@ -367,6 +386,7 @@ export default Plugin.define({
                 ].join("\n"),
                 sessionID,
                 sessionDir,
+                context?.signal,
               )
             } catch (error) {
               orchestrationError = `verifier unavailable: ${errorText(error)}`
@@ -386,6 +406,7 @@ export default Plugin.define({
                   ].join("\n"),
                   sessionID,
                   sessionDir,
+                  context?.signal,
                 )
               } catch (error) {
                 orchestrationError = `skeptic unavailable: ${errorText(error)}`
