@@ -12,6 +12,7 @@ import {
   formatResult,
   hasTestLikePath,
   isCleanVerdict,
+  isCodeFile,
   isProbablyText,
   isTextExtension,
   scopedTrackedFiles,
@@ -168,6 +169,18 @@ describe("path helpers", () => {
     expect(isTextExtension(".github/CODEOWNERS")).toBe(true)
     expect(isTextExtension("src/v1.2/Makefile")).toBe(true)
     expect(isTextExtension("dir.with.dots/file.exe")).toBe(false)
+  })
+
+  test("isCodeFile accepts source/config and rejects docs/text", () => {
+    expect(isCodeFile("src/index.ts")).toBe(true)
+    expect(isCodeFile("app/main.py")).toBe(true)
+    expect(isCodeFile("package.json")).toBe(true)
+    expect(isCodeFile("Makefile")).toBe(true)
+    expect(isCodeFile("Dockerfile")).toBe(true)
+    expect(isCodeFile("README.md")).toBe(false)
+    expect(isCodeFile("notes.txt")).toBe(false)
+    expect(isCodeFile("a/b.exe")).toBe(false)
+    expect(isCodeFile("LICENSE")).toBe(false)
   })
 
   test("isProbablyText rejects NUL bytes", () => {

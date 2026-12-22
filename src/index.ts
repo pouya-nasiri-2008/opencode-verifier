@@ -8,6 +8,7 @@ import {
   findProjectRoots,
   hasTestLikePath,
   isCleanVerdict,
+  isCodeFile,
   isProbablyText,
   isTextExtension,
   runTargetedChecks,
@@ -276,7 +277,10 @@ export default Plugin.define({
           )
           await loadTracked(sessionID)
           const { files } = scopedTrackedFiles(editedFiles, sessionID)
-          const signature = sessionID ? await trackedSignature(files, sessionDir) : ""
+          const codeFiles = files.filter(isCodeFile)
+          const signature = sessionID
+            ? await trackedSignature(codeFiles, sessionDir)
+            : ""
 
           const roots = await findProjectRoots(sessionDir, files)
           const vcsDir = roots[0] ?? sessionDir
@@ -556,8 +560,13 @@ export default Plugin.define({
             await loadTracked(sid)
             const { files } = scopedTrackedFiles(editedFiles, sid)
             if (!files.length) continue
+            const codeFiles = files.filter(isCodeFile)
+            if (!codeFiles.length) {
+              debugLog(`auto-verify skip session=${sid}: no code files changed`)
+              continue
+            }
             const sessionDir = await resolveSessionDirectory(sid)
-            const signature = await trackedSignature(files, sessionDir)
+            const signature = await trackedSignature(codeFiles, sessionDir)
             debugLog(
               `auto-verify event session=${sid} files=${files.length} sigMatch=${lastAutoSignature.get(sid) === signature} cooldownLeftMs=${Math.max(0, (lastAutoRunAt.get(sid) ?? 0) + cooldownMs - Date.now())}`,
             )
@@ -566,7 +575,7 @@ export default Plugin.define({
 
             autoRunning.add(sid)
             lastAutoRunAt.set(sid, Date.now())
-            debugLog(`auto-verify started session=${sid} files=${files.length}`)
+            debugLog(`auto-verify started session=${sid} codeFiles=${codeFiles.length}`)
             try {
               const { verifierText, skepticText, orchestrationError } =
                 await runVerification(

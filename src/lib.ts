@@ -152,6 +152,36 @@ export function isTextExtension(filePath: string): boolean {
   return TEXT_EXTENSIONS.has(ext)
 }
 
+const CODE_EXTENSIONS = new Set([
+  ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs",
+  ".py", ".rs", ".go", ".java", ".c", ".cc", ".cpp", ".cxx", ".h", ".hpp",
+  ".cs", ".rb", ".sh", ".ps1", ".php", ".kt", ".kts", ".swift", ".sql",
+  ".vue", ".svelte", ".lua", ".dart", ".scala", ".clj", ".ex", ".exs",
+  ".erl", ".hrl", ".hs", ".lhs", ".pl", ".pm", ".m", ".mm", ".fs", ".fsx",
+  ".vb", ".zig", ".nim", ".cr", ".r", ".jl", ".asm", ".s",
+  ".json", ".toml", ".yml", ".yaml", ".xml", ".proto", ".graphql", ".gql",
+  ".gradle", ".ini", ".cfg", ".conf", ".properties",
+  ".html", ".css", ".scss",
+])
+
+const CODE_BASENAMES = new Set([
+  "Makefile",
+  "Dockerfile",
+  "CMakeLists.txt",
+  "BUILD",
+  "WORKSPACE",
+])
+
+/** True for source/config files whose changes warrant verification. */
+export function isCodeFile(filePath: string): boolean {
+  const slash = Math.max(filePath.lastIndexOf("/"), filePath.lastIndexOf("\\"))
+  const base = slash >= 0 ? filePath.slice(slash + 1) : filePath
+  if (CODE_BASENAMES.has(base)) return true
+  const dot = base.lastIndexOf(".")
+  const ext = dot <= 0 ? "" : base.slice(dot).toLowerCase()
+  return CODE_EXTENSIONS.has(ext)
+}
+
 export function isProbablyText(bytes: Uint8Array): boolean {
   const limit = Math.min(bytes.length, 8192)
   for (let i = 0; i < limit; i++) {

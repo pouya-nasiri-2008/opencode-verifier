@@ -58,7 +58,8 @@ or report them. Anti-loop guards: a signature of the tracked files
 repeat runs on unchanged work. Auto-verify is intentionally lightweight: it
 runs only the verifier (the skeptic stays in the manual `/verify` path,
 unless `autoVerifySkeptic: true`) using standalone child sessions, so it
-adds no background notifications to the parent session.
+adds no background notifications to the parent session. It triggers only
+when source/config files changed; docs/text-only edits are skipped.
 
 Disable or tune it with plugin options:
 
