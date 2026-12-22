@@ -15,6 +15,7 @@ import {
   scopedTrackedFiles,
   stringifyValue,
   truncate,
+  usableRequirement,
 } from "./lib"
 
 const MAX_STATUS_CHARS = 4000
@@ -98,8 +99,9 @@ export default Plugin.define({
         const text =
           [...texts]
             .reverse()
-            .find((t) => !t.startsWith("[opencode-verifier auto-check]")) ??
-          texts[texts.length - 1]
+            .filter((t) => !t.startsWith("[opencode-verifier auto-check]"))
+            .map((t) => usableRequirement(t))
+            .find((t) => t !== "") ?? ""
         if (text) return truncate(text, 2000)
       } catch {
         // Fall through to the generic auto-verify requirement.

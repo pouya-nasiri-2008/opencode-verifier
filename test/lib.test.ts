@@ -17,6 +17,7 @@ import {
   isTextExtension,
   scopedTrackedFiles,
   truncate,
+  usableRequirement,
 } from "../src/lib.ts"
 
 describe("truncate", () => {
@@ -123,6 +124,20 @@ describe("extractAssistantText", () => {
     expect(isCleanVerdict("not VERIFIED - found issues")).toBe(false)
     expect(isCleanVerdict("CONFIRMED ISSUES\n1. bad")).toBe(false)
     expect(isCleanVerdict("")).toBe(false)
+    expect(
+      isCleanVerdict(
+        "I can't return VERIFIED here because the requirement is vague. No confirmed code defects found in the inspected content.",
+      ),
+    ).toBe(true)
+  })
+
+  test("usableRequirement rejects short question-only prompts", () => {
+    expect(usableRequirement("چی شد؟")).toBe("")
+    expect(usableRequirement("What happened?")).toBe("")
+    expect(usableRequirement("make auto-verify skip docs-only edits")).toBe(
+      "make auto-verify skip docs-only edits",
+    )
+    expect(usableRequirement("  ")).toBe("")
   })
 
   test("returns empty string when there is no assistant text", () => {

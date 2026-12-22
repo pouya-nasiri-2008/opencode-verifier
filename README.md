@@ -60,6 +60,8 @@ runs only the verifier (the skeptic stays in the manual `/verify` path,
 unless `autoVerifySkeptic: true`) using standalone child sessions, so it
 adds no background notifications to the parent session. It triggers only
 when source/config files changed; docs/text-only edits are skipped.
+Question/status-only prompts are not treated as specifications — auto-verify
+falls back to a generic consistency requirement for those turns.
 
 Disable or tune it with plugin options:
 

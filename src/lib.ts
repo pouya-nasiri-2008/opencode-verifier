@@ -108,7 +108,22 @@ export function extractLastUserText(messages: unknown): string {
 /** A skeptic verdict is clean only when it starts with the clean marker. */
 export function isCleanVerdict(verdict: string): boolean {
   const normalized = verdict.trim().replace(/^[#>*\s-]+/, "")
-  return /^(NO CONFIRMED ISSUES|VERIFIED)\b/i.test(normalized)
+  if (/^(NO CONFIRMED ISSUES|VERIFIED)\b/i.test(normalized)) return true
+  // Models sometimes explain why they cannot certify against a vague
+  // requirement while still stating that no defects were confirmed.
+  return /no confirmed (issues?|code defects?|defects?)\b/i.test(normalized)
+}
+
+/**
+ * Return the text usable as a verification requirement, or "" when it is
+ * only a short question/status prompt (e.g. "چی شد؟") rather than a
+ * specification of intended behavior.
+ */
+export function usableRequirement(text: string): string {
+  const trimmed = text.trim()
+  if (!trimmed) return ""
+  if (/[؟?]\s*$/.test(trimmed) && trimmed.length < 120) return ""
+  return trimmed
 }
 
 /** Existing lint/typecheck scripts; test only when asked or clearly relevant. */
