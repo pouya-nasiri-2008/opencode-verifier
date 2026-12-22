@@ -197,28 +197,50 @@ export default Plugin.define({
         childID = created?.id ?? created?.sessionID
         if (!childID) throw new Error(`${agentID} session create returned no id`)
         await ctx.session.prompt({ sessionID: childID, text: prompt })
-        // Poll the child context until its assistant text lands. A single
-        // wait() can return before a standalone session starts executing,
-        // leaving no text to extract.
+        // Poll the child context until its assistant text lands AND the
+        // child has actually finished. A single wait() can return before
+        // a standalone session starts executing, and interim commentary
+        // ("I'll examine...") must not be mistaken for the final verdict.
         const deadline = Date.now() + 180_000
         let text = ""
+        let lastText = ""
+        let lastCount = -1
+        let stablePolls = 0
         while (Date.now() < deadline) {
           if (signal?.aborted) throw new Error(`${agentID} review aborted`)
           const messages = await ctx.session.context({ sessionID: childID })
-          text = extractAssistantText(messages)
-          if (text) break
-          if (/Free usage limit reached|QuotaExceeded/i.test(stringifyValue(messages))) {
-            throw new Error(`${agentID} session failed: free usage limit reached`)
+          const candidate = extractAssistantText(messages)
+          if (candidate && candidate === lastText && messages.length === lastCount) {
+            stablePolls++
+          } else {
+            lastText = candidate
+            lastCount = messages.length
+            stablePolls = 0
           }
+          let finished = false
+          let failed = false
+          let statusKnown = false
           try {
             const child: any = await ctx.session.get({ sessionID: childID })
-            if (child?.outcome === "failed") {
-              throw new Error(`${agentID} session failed (outcome=failed)`)
-            }
-          } catch (error) {
-            if (error instanceof Error && error.message.includes("session failed")) {
-              throw error
-            }
+            failed = child?.outcome === "failed"
+            statusKnown =
+              Boolean(child?.outcome) || typeof child?.time?.idle === "number"
+            finished =
+              Boolean(child?.outcome) ||
+              (typeof child?.time?.idle === "number" &&
+                child.time.idle >= (child.time.busy ?? 0))
+          } catch {
+            // Status unknown: fall back to the stability check below.
+          }
+          if (failed) {
+            throw new Error(`${agentID} session failed (outcome=failed)`)
+          }
+          if (candidate && (finished || (!statusKnown && stablePolls >= 15))) {
+            text = candidate
+            break
+          }
+          if (/Free usage limit reached|QuotaExceeded/i.test(stringifyValue(messages))) {
+            throw new Error(`${agentID} session failed: free usage limit reached`)
           }
           await new Promise<void>((resolve, reject) => {
             if (signal?.aborted) {
