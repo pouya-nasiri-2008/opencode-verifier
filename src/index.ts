@@ -6,6 +6,7 @@ import {
   extractAssistantText,
   extractUserTexts,
   findProjectRoots,
+  formatVcsData,
   hasTestLikePath,
   isCleanVerdict,
   isCodeFile,
@@ -19,12 +20,12 @@ import {
   usableRequirement,
 } from "./lib"
 
-const MAX_STATUS_CHARS = 4000
-const MAX_DIFF_CHARS = 12000
+const MAX_STATUS_CHARS = 2000
+const MAX_DIFF_CHARS = 6000
 const MAX_TRACKED_FILES = 200
-const MAX_CONTENT_FILES = 20
-const MAX_CONTENT_CHARS_PER_FILE = 8000
-const MAX_CONTENT_CHARS_TOTAL = 30000
+const MAX_CONTENT_FILES = 12
+const MAX_CONTENT_CHARS_PER_FILE = 3000
+const MAX_CONTENT_CHARS_TOTAL = 10000
 
 const VERIFIER_SYSTEM = [
   "You are an independent, read-only verifier for an OpenCode coding session.",
@@ -368,13 +369,13 @@ export default Plugin.define({
               return `unavailable: VCS directory mismatch (expected ${usedDir}, got ${returnedDir})`
             }
             let text = truncate(
-              stringifyValue(raw),
+              formatVcsData(raw, kind),
               kind === "status"
                 ? options?.lightweight
-                  ? 2000
+                  ? 1000
                   : MAX_STATUS_CHARS
                 : options?.lightweight
-                  ? 8000
+                  ? 3000
                   : MAX_DIFF_CHARS,
             )
             if (Array.isArray(raw?.data) && raw.data.length === 0) {
@@ -389,7 +390,7 @@ export default Plugin.define({
             files,
             sessionDir,
             options?.lightweight
-              ? { maxFiles: 10, perFile: 4000, total: 12000 }
+              ? { maxFiles: 6, perFile: 2000, total: 5000 }
               : {
                   maxFiles: MAX_CONTENT_FILES,
                   perFile: MAX_CONTENT_CHARS_PER_FILE,
@@ -609,7 +610,7 @@ export default Plugin.define({
       typeof autoOptions.autoVerifyCooldownMs === "number" &&
       autoOptions.autoVerifyCooldownMs > 0
         ? autoOptions.autoVerifyCooldownMs
-        : 600_000
+        : 1_200_000
     const controller = new AbortController()
     const debugLog = (msg: string) => {
       if (autoOptions.debug === true) console.log(`[verifier] ${msg}`)
@@ -636,6 +637,25 @@ export default Plugin.define({
               continue
             }
             const sessionDir = await resolveSessionDirectory(sid)
+            if (codeFiles.length === 1) {
+              let totalBytes = 0
+              try {
+                const info = await stat(
+                  isAbsolute(codeFiles[0])
+                    ? codeFiles[0]
+                    : join(sessionDir, codeFiles[0]),
+                )
+                totalBytes = info.size
+              } catch {
+                totalBytes = 0
+              }
+              if (totalBytes < 300) {
+                debugLog(
+                  `auto-verify skip session=${sid}: tiny change (${totalBytes} bytes)`,
+                )
+                continue
+              }
+            }
             const signature = await trackedSignature(codeFiles, sessionDir)
             debugLog(
               `auto-verify event session=${sid} files=${files.length} sigMatch=${lastAutoSignature.get(sid) === signature} cooldownLeftMs=${Math.max(0, (lastAutoRunAt.get(sid) ?? 0) + cooldownMs - Date.now())}`,

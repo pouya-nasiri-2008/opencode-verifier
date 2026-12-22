@@ -11,6 +11,7 @@ import {
   findMarkerRoots,
   findProjectRoots,
   formatResult,
+  formatVcsData,
   hasTestLikePath,
   isCleanVerdict,
   isCodeFile,
@@ -225,6 +226,41 @@ describe("path helpers", () => {
   test("isProbablyText rejects NUL bytes", () => {
     expect(isProbablyText(new TextEncoder().encode("hello"))).toBe(true)
     expect(isProbablyText(new Uint8Array([104, 105, 0, 33]))).toBe(false)
+  })
+})
+
+describe("formatVcsData", () => {
+  test("status renders one compact line per file", () => {
+    const raw = {
+      location: { directory: "/repo" },
+      data: [
+        { file: "src/a.ts", status: "modified", additions: 10, deletions: 2 },
+        { file: "src/b.ts", status: "added", additions: 5, deletions: 0 },
+      ],
+    }
+    expect(formatVcsData(raw, "status")).toBe(
+      "- src/a.ts (modified +10/-2)\n- src/b.ts (added +5/-0)",
+    )
+    expect(formatVcsData({ data: [] }, "status")).toBe("(no changes)")
+  })
+
+  test("diff renders raw patches without JSON escaping", () => {
+    const raw = {
+      data: [
+        {
+          file: "src/a.ts",
+          patch: "diff --git a/src/a.ts b/src/a.ts\n@@ -1 +1 @@\n-old\n+new\n",
+        },
+      ],
+    }
+    const out = formatVcsData(raw, "diff")
+    expect(out).toContain("--- src/a.ts")
+    expect(out).toContain("+new")
+    expect(out).not.toContain("\\n")
+  })
+
+  test("falls back to JSON for unknown shapes", () => {
+    expect(formatVcsData({ hello: "world" }, "status")).toContain("hello")
   })
 })
 

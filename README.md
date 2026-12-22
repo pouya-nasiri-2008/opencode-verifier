@@ -54,14 +54,15 @@ verifies them when the session goes idle — no manual call needed. It stays
 silent when clean; if confirmed issues (or an orchestration failure) are
 found, it injects a synthetic message into the session so the agent can fix
 or report them. Anti-loop guards: a signature of the tracked files
-(path + size + mtime) and a per-session cooldown (default 10 minutes) prevent
+(path + size + mtime) and a per-session cooldown (default 20 minutes) prevent
 repeat runs on unchanged work. Auto-verify is intentionally lightweight: it
 runs only the verifier (the skeptic stays in the manual `/verify` path,
 unless `autoVerifySkeptic: true`), uses a smaller evidence budget, and skips
 the package test script (lint/typecheck only). It triggers only when
 meaningful source/config files changed — docs/text-only edits, lockfiles,
 and generated/output paths are skipped, and turns with no specifiable
-requirement (question/status-only prompts) are skipped entirely. Free-quota
+requirement (question/status-only prompts) are skipped entirely. Tiny
+single-file edits (under 300 bytes) are also skipped in auto mode. Free-quota
 failures back off for an hour and stay silent in auto mode instead of
 injecting a message.
 

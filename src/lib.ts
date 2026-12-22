@@ -324,6 +324,35 @@ export function formatResult(label: string, result: ExecResult): string {
     : `- ${label}: ${status}`
 }
 
+/**
+ * Render VCS status/diff data compactly (one line per file / raw patches)
+ * instead of JSON-escaping the whole payload into the evidence packet.
+ */
+export function formatVcsData(raw: unknown, kind: "status" | "diff"): string {
+  const data = (raw as any)?.data
+  if (!Array.isArray(data)) return stringifyValue(raw)
+  if (kind === "status") {
+    if (!data.length) return "(no changes)"
+    return data
+      .map((entry: any) => {
+        const counts =
+          typeof entry?.additions === "number" || typeof entry?.deletions === "number"
+            ? ` +${entry.additions ?? 0}/-${entry.deletions ?? 0}`
+            : ""
+        return `- ${entry?.file ?? "?"} (${entry?.status ?? "changed"}${counts})`
+      })
+      .join("\n")
+  }
+  const patches = data
+    .map((entry: any) =>
+      typeof entry?.patch === "string" && entry.patch
+        ? `--- ${entry.file ?? "?"}\n${entry.patch}`
+        : null,
+    )
+    .filter(Boolean)
+  return patches.length ? patches.join("\n") : "(no patch)"
+}
+
 /** Parent directories of a path, nearest first. */
 export function ancestorDirs(filePath: string, maxLevels = 8): string[] {
   const out: string[] = []
