@@ -36,18 +36,10 @@ const VERIFIER_SYSTEM = [
   "If you find no confirmed issue, reply VERIFIED and list the areas you actually checked.",
 ].join("\n")
 
-const SKEPTIC_SYSTEM = [
-  "You are a skeptical filter for verification findings.",
-  "For each finding, try to refute it using only the supplied evidence.",
-  "Drop findings that are unsupported, duplicated, style-only, or contradicted by the evidence.",
-  "Return only confirmed, actionable issues with their evidence intact.",
-  "If every finding fails scrutiny, reply NO CONFIRMED ISSUES.",
-].join("\n")
-
 const VERIFY_WORKFLOW = [
   "Run the verification workflow now, without making unrelated changes:",
-  "1. Call verifier_check with the original requirement for this work. It gathers evidence, runs targeted checks, and runs the verifier and skeptic subagents, returning only confirmed findings. (Auto-verify may already have run on session idle; calling again is still allowed.)",
-  "2. If verifier_check reports orchestration unavailable, spawn the verifier subagent yourself (or a general-purpose subagent acting as verifier) with the requirement and evidence, keep it read-only, then pass findings to the skeptic subagent.",
+  "1. Call verifier_check with the original requirement for this work. It gathers evidence, runs targeted checks, and runs the verifier subagent, returning only confirmed findings. (Auto-verify may already have run on session idle; calling again is still allowed.)",
+  "2. If verifier_check reports orchestration unavailable, spawn the verifier subagent yourself (or a general-purpose subagent acting as verifier) with the requirement and evidence, keep it read-only.",
   "3. Only if the original task asked for fixes, fix confirmed issues and re-verify once; otherwise report findings and make no edits.",
   "Final report: checks run and results, confirmed issues fixed or unresolved, and residual risk. Do not claim verified for anything you did not actually check.",
 ].join("\n")
@@ -301,23 +293,15 @@ export default Plugin.define({
         agent.system = VERIFIER_SYSTEM
         denyMutations(agent)
       })
-      editor.update("skeptic", (agent) => {
-        agent.description =
-          "Skeptical filter that tries to refute verifier findings and drops false positives"
-        agent.mode = "subagent"
-        agent.system = SKEPTIC_SYSTEM
-        denyMutations(agent)
-      })
     })
 
     async function runVerification(
       input: any,
       context: any,
-      options?: { skipSkeptic?: boolean; lightweight?: boolean },
+      options?: { lightweight?: boolean },
     ): Promise<{
       report: string
       verifierText: string
-      skepticText: string
       orchestrationError: string
     }> {
           const sessionID: string | undefined = context?.sessionID
@@ -445,7 +429,6 @@ export default Plugin.define({
           ].join("\n")
 
           let verifierText = ""
-          let skepticText = ""
           let orchestrationError = ""
           if (input?.orchestrate !== false) {
             try {
@@ -464,27 +447,6 @@ export default Plugin.define({
             } catch (error) {
               orchestrationError = `verifier unavailable: ${errorText(error)}`
             }
-            if (verifierText && options?.skipSkeptic !== true) {
-              try {
-                skepticText = await runReviewAgent(
-                  "skeptic",
-                  "Skeptic review",
-                  [
-                    "Try to refute each verifier finding below using only the evidence. Return only confirmed, actionable issues, or NO CONFIRMED ISSUES.",
-                    "",
-                    evidence,
-                    "",
-                    "## Verifier findings",
-                    verifierText,
-                  ].join("\n"),
-                  sessionID,
-                  sessionDir,
-                  context?.signal,
-                )
-              } catch (error) {
-                orchestrationError = `skeptic unavailable: ${errorText(error)}`
-              }
-            }
           }
 
           const sections = [`# Verification evidence`, "", evidence, ""]
@@ -497,13 +459,7 @@ export default Plugin.define({
             if (orchestrationError) {
               sections.push("## Orchestration error", orchestrationError, "")
             }
-            if (options?.skipSkeptic !== true) {
-              sections.push(
-                "## Skeptic verdict (confirmed issues only)",
-                skepticText || "not run",
-                "",
-              )
-            }
+
           }
           sections.push("## Next steps", VERIFY_WORKFLOW)
 
@@ -511,7 +467,6 @@ export default Plugin.define({
             sessionID &&
             input?.orchestrate !== false &&
             verifierText &&
-            (skepticText || options?.skipSkeptic === true) &&
             !orchestrationError
           ) {
             lastAutoSignature.set(sessionID, signature)
@@ -519,7 +474,6 @@ export default Plugin.define({
           return {
             report: sections.join("\n"),
             verifierText,
-            skepticText,
             orchestrationError,
           }
     }
@@ -532,7 +486,7 @@ export default Plugin.define({
       editor.add({
         name: "check",
         description:
-          "Verify recent changes end-to-end: gather read-only evidence (session-tracked edited files and their contents, VCS status, working diff), run targeted project checks (existing typecheck/lint scripts, test when relevant, py_compile for changed Python files), then run the verifier and skeptic subagents and return the evidence, check results, and both verdicts. Set orchestrate=false for evidence only, or checks='none' to skip deterministic checks. Never edits files.",
+          "Verify recent changes end-to-end: gather read-only evidence (session-tracked edited files and their contents, VCS status, working diff), run targeted project checks (existing typecheck/lint scripts, test when relevant, py_compile for changed Python files), then run the verifier subagent and return the evidence, check results, and the verdict. Set orchestrate=false for evidence only, or checks='none' to skip deterministic checks. Never edits files.",
         input: {
           type: "object",
           properties: {
@@ -555,7 +509,7 @@ export default Plugin.define({
             orchestrate: {
               type: "boolean",
               description:
-                "Run verifier and skeptic child sessions (default true). Set false to return evidence and checks only.",
+                "Run the verifier child session (default true). Set false to return evidence and checks only.",
             },
           },
           required: [],
@@ -591,7 +545,7 @@ export default Plugin.define({
       editor.add({
         name: "verify",
         description:
-          "Verify recent changes: gather evidence, run targeted checks, and review with verifier + skeptic subagents",
+          "Verify recent changes: gather evidence, run targeted checks, and review with the verifier subagent",
         execute: async ({ sessionID, prompt, delivery }) => {
           const focus = typeof prompt?.text === "string" ? prompt.text.trim() : ""
           await ctx.session.prompt({
@@ -673,16 +627,13 @@ export default Plugin.define({
             lastAutoRunAt.set(sid, Date.now())
             debugLog(`auto-verify started session=${sid} codeFiles=${codeFiles.length}`)
             try {
-              const { verifierText, skepticText, orchestrationError } =
+              const { verifierText, orchestrationError } =
                 await runVerification(
                   { requirement: requirementText },
                   { sessionID: sid },
-                  {
-                    skipSkeptic: autoOptions.autoVerifySkeptic !== true,
-                    lightweight: true,
-                  },
+                  { lightweight: true },
                 )
-              const verdictText = skepticText || verifierText
+              const verdictText = verifierText
               const quotaFailure = /free usage limit|quota/i.test(orchestrationError)
               if (quotaFailure) lastQuotaFailureAt.set(sid, Date.now())
               const clean =
