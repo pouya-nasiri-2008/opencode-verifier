@@ -272,7 +272,12 @@ export default Plugin.define({
           try {
             await ctx.session.remove({ sessionID: childID })
           } catch {
-            // Best-effort cleanup.
+            try {
+              await ctx.session.interrupt({ sessionID: childID, resume: false })
+              await ctx.session.remove({ sessionID: childID })
+            } catch {
+              // Best-effort cleanup.
+            }
           }
         }
       }
