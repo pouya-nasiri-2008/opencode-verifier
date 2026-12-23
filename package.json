@@ -1,6 +1,6 @@
 {
   "name": "opencode-verifier",
-  "version": "0.7.1",
+  "version": "0.7.2",
   "description": "Read-only verification plugin for OpenCode: independent verifier and skeptic subagents, an orchestrated evidence/checks tool, and a /verify command.",
   "type": "module",
   "exports": {

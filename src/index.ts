@@ -584,6 +584,12 @@ export default Plugin.define({
             signal: controller.signal,
           } as any)) {
             const sid: string | undefined = (event as any)?.data?.sessionID
+            const eventDir: string | undefined = (event as any)?.location?.directory
+            if (typeof eventDir === "string") {
+              const norm = (p: string) =>
+                p.replace(/\\/g, "/").replace(/\/+$/, "").toLowerCase()
+              if (norm(eventDir) !== norm(ctx.location.directory)) continue
+            }
             if (!sid || autoRunning.has(sid)) continue
             await loadTracked(sid)
             const { files } = scopedTrackedFiles(editedFiles, sid)
